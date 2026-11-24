@@ -1,0 +1,255 @@
+#include "ChopEngine.h"
+#include <cmath>
+
+namespace ac
+{
+static constexpr int chunk = 256;
+
+void ChopEngine::prepare (double sampleRate)
+{
+    sr = sampleRate > 0 ? sampleRate : 48000.0;
+    for (auto& d : dl) d.assign ((size_t) (sr * 3.0) + 4, 0.0f);
+    sendL.assign (chunk, 0.0f); sendR.assign (chunk, 0.0f);
+    reverb.setSampleRate (sr);
+    smooth = (float) (1.0 - std::exp (-1.0 / (0.02 * sr)));   // 20 ms control smoothing
+    reset();
+}
+
+void ChopEngine::reset()
+{
+    for (auto& v : voices) { v.active = false; v.data = nullptr; }
+    for (auto& d : dl) std::fill (d.begin(), d.end(), 0.0f);
+    dlPos = 0; dlTime = 0.0f; echoLp[0] = echoLp[1] = 0.0f;
+    for (int c = 0; c < 2; ++c) { lp[c] = {}; hp[c] = {}; }
+    lastLpHz = lastHpHz = -1.0f;
+    reverb.reset();
+    anchorValid = false; wasPlaying = false; sinceAnchor = 0;
+    sMix = 1.0f; sSpace = 0.0f; sCut = 0.0f;
+    totalSamples = 0; currentEvent = -1; voiceCounter = 0;
+}
+
+float ChopEngine::read (const juce::AudioBuffer<float>& b, int ch, double pos)
+{
+    const int len = b.getNumSamples();
+    const float* d = b.getReadPointer (juce::jmin (ch, b.getNumChannels() - 1));
+    const int i = (int) std::floor (pos);
+    const float t = (float) (pos - i);
+    auto at = [&] (int k) { return d[juce::jlimit (0, len - 1, k)]; };
+    const float x0 = at (i - 1), x1 = at (i), x2 = at (i + 1), x3 = at (i + 2);
+    const float c1 = 0.5f * (x2 - x0), c2 = x0 - 2.5f * x1 + 2.0f * x2 - 0.5f * x3, c3 = 0.5f * (x3 - x0) + 1.5f * (x1 - x2);
+    return ((c3 * t + c2) * t + c1) * t + x1;
+}
+
+void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, double bpm)
+{
+    const auto& e = s.pattern.events[(size_t) idx];
+    const auto& sl = s.slices[(size_t) juce::jlimit (0, (int) s.slices.size() - 1, e.slice)];
+    const bool useStretch = p.sync == syncStretch && s.stretched != nullptr && std::abs (s.stretchedBpm - bpm) < 0.05;
+    AudioData* d = useStretch ? s.stretched.get() : s.source.get();
+    const double f = useStretch ? (double) d->buf.getNumSamples() / (double) s.source->buf.getNumSamples() : 1.0;
+
+    // Choke: a new chop cuts the one before with a 3 ms fade (no clicks, no mush).
+    for (auto& v : voices)
+        if (v.active)
+        {
+            const float step = (float) (1.0 / (0.003 * sr));
+            if (! v.releasing || v.relStep < step) { v.releasing = true; v.relStep = step; }
+        }
+
+    Voice* v = nullptr;
+    for (auto& x : voices) if (! x.active) { v = &x; break; }
+    if (v == nullptr) { v = &voices[0]; for (auto& x : voices) if (x.age < v->age) v = &x; }
+
+    v->active = true; v->releasing = false; v->rel = 1.0f; v->relStep = 0.0f;
+    v->data = d;
+    v->a = sl.start * f; v->b = juce::jmax (v->a + 2.0, sl.end * f);
+    v->dir = e.reverse ? -1 : 1;
+    v->pos = e.reverse ? v->b - 1.0 : v->a;
+    double rate = d->rate / sr;
+    if (p.sync == syncVari) rate *= bpm / juce::jmax (1.0, s.loopBpm);
+    rate *= std::pow (2.0, (e.semis + (double) p.pitch + p.transpose) / 12.0);
+    v->rate = juce::jlimit (0.05, 16.0, rate);
+    const double beats = e.len / (double) ticksPerBeat * juce::jlimit (0.05, 1.0, p.gate / 100.0);
+    v->gateLeft = juce::jmax ((juce::int64) 1, (juce::int64) std::llround (beats * 60.0 / bpm * sr));
+    v->fadeInLen = juce::jmax (1, (int) (0.0015 * sr)); v->fadeIn = 0;
+    v->level = e.level / 100.0f * s.norm;
+    v->age = ++voiceCounter;
+    currentEvent = idx;
+}
+
+void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L, float* R, int from, int to, double bpm)
+{
+    const float fadeOut = (float) (0.004 * sr);
+    const float relGate = (float) (1.0 / (0.004 * sr));
+    const bool loopOn = s != nullptr && s->hasAudio() && wasPlaying;
+    const AudioData* loopData = nullptr;
+    double loopLen = 0.0;
+    if (loopOn)
+    {
+        const bool useStretch = p.sync == syncStretch && s->stretched != nullptr && std::abs (s->stretchedBpm - bpm) < 0.05;
+        loopData = useStretch ? s->stretched.get() : s->source.get();
+        loopLen = loopData->buf.getNumSamples();
+    }
+    const double bps = bpm / (60.0 * sr);
+    const float mixT = juce::jlimit (0.0f, 1.0f, p.mix / 100.0f), spaceT = juce::jlimit (0.0f, 1.0f, p.space / 100.0f);
+    const float toneT = juce::jlimit (-100.0f, 100.0f, p.tone);
+    const float dlTarget = (float) juce::jlimit (1.0, (double) dl[0].size() - 4, 0.75 * 60.0 / bpm * sr);
+    if (dlTime <= 0.0f) dlTime = dlTarget;
+    const int dlN = (int) dl[0].size();
+    const float nyq = (float) (0.45 * sr);
+
+    for (int i = from; i < to; ++i)
+    {
+        float cl = 0.0f, cr = 0.0f;
+        for (auto& v : voices)
+        {
+            if (! v.active) continue;
+            const double dist = (v.dir > 0 ? (v.b - 1.0 - v.pos) : (v.pos - v.a)) / v.rate;
+            if (dist <= 0.0) { v.active = false; continue; }
+            const float envIn = juce::jmin (1.0f, (float) (v.fadeIn + 1) / (float) v.fadeInLen);
+            if (v.fadeIn < v.fadeInLen) ++v.fadeIn;
+            const float envEnd = juce::jmin (1.0f, (float) dist / fadeOut);
+            if (v.gateLeft > 0 && --v.gateLeft == 0 && (! v.releasing || v.relStep < relGate)) { v.releasing = true; v.relStep = relGate; }
+            if (v.releasing) { v.rel -= v.relStep; if (v.rel <= 0.0f) { v.active = false; continue; } }
+            const float g = v.level * envIn * envEnd * v.rel;
+            const auto& b = v.data->buf;
+            const float l = read (b, 0, v.pos);
+            const float r = b.getNumChannels() > 1 ? read (b, 1, v.pos) : l;
+            cl += l * g; cr += r * g;
+            v.pos += v.rate * v.dir;
+        }
+
+        sMix += (mixT - sMix) * smooth;
+        sSpace += (spaceT - sSpace) * smooth;
+        sCut += (toneT - sCut) * smooth;
+
+        float yl = cl * sMix, yr = cr * sMix;
+        if (loopOn && sMix < 0.9999f)
+        {
+            const double ppq = anchorPpq + (double) (sinceAnchor + i) * bps;
+            const double beats = (double) s->loopBeats;
+            double u = std::fmod (ppq, beats) / beats;
+            if (u < 0) u += 1.0;
+            const double pos = u * loopLen;
+            const float g = (1.0f - sMix) * s->norm;
+            const float l = read (loopData->buf, 0, pos);
+            const float r = loopData->buf.getNumChannels() > 1 ? read (loopData->buf, 1, pos) : l;
+            yl += l * g; yr += r * g;
+        }
+
+        // TONE: low-pass (left) / high-pass (right), both always running so the sweep is smooth.
+        const float lpHz = sCut < 0.0f ? juce::jmin (nyq, 20000.0f * std::pow (0.02f, -sCut / 100.0f)) : juce::jmin (nyq, 20000.0f);
+        const float hpHz = sCut > 0.0f ? 20.0f * std::pow (100.0f, sCut / 100.0f) : 20.0f;
+        if (std::abs (lpHz - lastLpHz) > lastLpHz * 0.0005f) { lpG = std::tan (juce::MathConstants<float>::pi * lpHz / (float) sr); lastLpHz = lpHz; }
+        if (std::abs (hpHz - lastHpHz) > lastHpHz * 0.0005f) { hpG = std::tan (juce::MathConstants<float>::pi * hpHz / (float) sr); lastHpHz = hpHz; }
+        auto svf = [] (Svf& st, float x, float gg, bool high)
+        {
+            const float k = 1.41421356f;
+            const float a1 = 1.0f / (1.0f + gg * (gg + k)), a2 = gg * a1, a3 = gg * a2;
+            const float v3 = x - st.ic2;
+            const float v1 = a1 * st.ic1 + a2 * v3;
+            const float v2 = st.ic2 + a2 * st.ic1 + a3 * v3;
+            st.ic1 = 2.0f * v1 - st.ic1; st.ic2 = 2.0f * v2 - st.ic2;
+            return high ? x - k * v1 - v2 : v2;
+        };
+        yl = svf (hp[0], svf (lp[0], yl, lpG, false), hpG, true);
+        yr = svf (hp[1], svf (lp[1], yr, lpG, false), hpG, true);
+
+        // SPACE: dotted-1/8 echo (ported from the VocalChop delay) feeding a reverb.
+        dlTime += (dlTarget - dlTime) * smooth;
+        const float sl = yl * sSpace, srr = yr * sSpace;
+        double rp = dlPos - (double) dlTime;
+        if (rp < 0) rp += dlN;
+        const int r0 = (int) rp; const float fr = (float) (rp - r0);
+        const int r1 = (r0 + 1) % dlN;
+        const float el = dl[0][(size_t) r0] + (dl[0][(size_t) r1] - dl[0][(size_t) r0]) * fr;
+        const float er = dl[1][(size_t) r0] + (dl[1][(size_t) r1] - dl[1][(size_t) r0]) * fr;
+        echoLp[0] += (el - echoLp[0]) * 0.35f; echoLp[1] += (er - echoLp[1]) * 0.35f;
+        dl[0][(size_t) dlPos] = sl + echoLp[1] * 0.38f;   // ping-pong feedback
+        dl[1][(size_t) dlPos] = srr + echoLp[0] * 0.38f;
+        dlPos = (dlPos + 1) % dlN;
+        sendL[(size_t) i] = sl * 0.8f + el * 0.35f;
+        sendR[(size_t) i] = srr * 0.8f + er * 0.35f;
+        L[i] = yl + el * 0.45f;
+        R[i] = yr + er * 0.45f;
+    }
+}
+
+void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L, float* R, int n, double ppq, double bpm, bool playing)
+{
+    bpm = juce::jlimit (20.0, 400.0, bpm);
+    int done = 0;
+    while (done < n)
+    {
+        const int m = juce::jmin (chunk, n - done);
+        float* l = L + done; float* r = R + done;
+        const double bps = bpm / (60.0 * sr);
+        const double chunkPpq = ppq + done * bps;
+        const bool active = playing && snap != nullptr && snap->hasAudio() && ! snap->pattern.events.empty();
+
+        if (! active)
+        {
+            if (wasPlaying)
+                for (auto& v : voices)
+                    if (v.active) { v.releasing = true; v.relStep = juce::jmax (v.relStep, (float) (1.0 / (0.005 * sr))); }
+            wasPlaying = false; anchorValid = false;
+            renderSpan (snap, p, l, r, 0, m, bpm);
+        }
+        else
+        {
+            const double predicted = anchorPpq + (double) sinceAnchor * bps;
+            if (! anchorValid || ! wasPlaying || std::abs (bpm - anchorBpm) > 1.0e-9 || std::abs (chunkPpq - predicted) > 1.5 * bps)
+            {
+                anchorValid = true; anchorPpq = chunkPpq; anchorBpm = bpm; sinceAnchor = 0;
+            }
+            wasPlaying = true;
+
+            // Which events start in this chunk? Sample k fires when ppq(k) first reaches the event.
+            const auto& ev = snap->pattern.events;
+            const double loopBeats = snap->pattern.bars * 4.0;
+            const double lo = anchorPpq + (double) sinceAnchor * bps, hi = anchorPpq + (double) (sinceAnchor + m) * bps;
+            std::array<std::pair<int, int>, 96> trig;
+            int nt = 0;
+            for (double c = std::floor ((lo - bps) / loopBeats); c <= std::floor (hi / loopBeats) && nt < (int) trig.size(); c += 1.0)
+                for (int k = 0; k < (int) ev.size() && nt < (int) trig.size(); ++k)
+                {
+                    const double e = c * loopBeats + tickToBeats (ev[(size_t) k].tick, p.swing);
+                    const auto at = (juce::int64) std::ceil ((e - anchorPpq) / bps - 1.0e-6);
+                    if (at >= sinceAnchor && at < sinceAnchor + m)
+                    {
+                        trig[(size_t) nt++] = { (int) (at - sinceAnchor), k };
+                        if (log != nullptr) log->push_back ({ totalSamples + (at - sinceAnchor), k, e });
+                    }
+                }
+            std::sort (trig.begin(), trig.begin() + nt);
+            int cur = 0;
+            for (int t = 0; t < nt; ++t)
+            {
+                renderSpan (snap, p, l, r, cur, trig[(size_t) t].first, bpm);
+                cur = trig[(size_t) t].first;
+                startVoice (*snap, p, trig[(size_t) t].second, bpm);
+            }
+            renderSpan (snap, p, l, r, cur, m, bpm);
+            sinceAnchor += m;
+        }
+
+        juce::Reverb::Parameters rp;
+        rp.roomSize = 0.8f; rp.damping = 0.45f; rp.wetLevel = 1.0f; rp.dryLevel = 0.0f; rp.width = 1.0f;
+        reverb.setParameters (rp);
+        reverb.processStereo (sendL.data(), sendR.data(), m);
+        for (int i = 0; i < m; ++i)
+        {
+            float a = l[i] + sendL[(size_t) i] * 0.9f, b = r[i] + sendR[(size_t) i] * 0.9f;
+            // Gentle safety limiter above -1 dBFS.
+            auto soft = [] (float x)
+            {
+                const float t = 0.89f, ax = std::abs (x);
+                return ax <= t ? x : std::copysign (t + (1.0f - t) * std::tanh ((ax - t) / (1.0f - t)), x);
+            };
+            l[i] = soft (a); r[i] = soft (b);
+        }
+        totalSamples += m;
+        done += m;
+    }
+}
+} // namespace ac

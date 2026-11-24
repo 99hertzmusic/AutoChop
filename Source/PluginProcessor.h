@@ -1,0 +1,111 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <array>
+#include <atomic>
+#include <optional>
+#include "Features.h"
+#include "ChopCore.h"
+#include "ChopEngine.h"
+#include "Licence/Licence.h"
+
+// AutoChop: drop in a vocal loop, it slices it and plays chopped patterns in a style, locked to the
+// host tempo. Instrument with AUDIO output only: it never makes MIDI (held MIDI notes only transpose).
+// No free tier: without a trial or key it outputs silence (Features.h, ac::gate).
+class AutoChopAudioProcessor : public juce::AudioProcessor,
+                               private juce::AudioProcessorValueTreeState::Listener,
+                               private juce::AsyncUpdater
+{
+public:
+    AutoChopAudioProcessor();
+    ~AutoChopAudioProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "AutoChop"; }
+    bool acceptsMidi() const override { return true; }      // optional: held notes transpose
+    bool producesMidi() const override { return false; }    // never: audio out only
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 4.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    juce::AudioProcessorValueTreeState apvts;
+
+    // ── Licence ─────────────────────────────────────────────────────────────
+    hz::Licence licence { ac::licenceProduct };
+    hz::LicenceInfo licenceInfo;                 // message thread
+    std::atomic<bool> unlocked { false };        // audio thread reads this
+    void setLicenceInfo (const hz::LicenceInfo& i) { licenceInfo = i; unlocked.store (i.unlocked()); }
+
+    // ── Loop + pattern (message thread) ────────────────────────────────────
+    bool loadFile (const juce::File& f, juce::String& error);
+    bool loadAudio (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name,
+                    const juce::String& path, std::optional<uint32_t> seed = {});
+    void chop();                                 // CHOP key: new random pattern in the current style
+    void chopWithSeed (uint32_t seed);
+    void regenerateIfNeeded();                   // style / bars changed -> same seed, new pattern
+    void setLoopBpm (double bpm);                // 0 = back to the detected tempo
+    ac::Snapshot::Ptr getSnapshot() const;
+    bool ensureStretched (double hostBpm);       // synchronous (render + tests)
+
+    // Render one loop of the pattern exactly as it plays (second pass, so echo / reverb tails wrap).
+    bool render (juce::AudioBuffer<float>& out, double sampleRate, double bpm);
+    juce::File renderToFile (const juce::File& target, juce::String& error);
+    juce::String suggestedFileName() const;
+    double renderBpm() const;
+    double renderRate() const;
+
+    // ── UI feedback ─────────────────────────────────────────────────────────
+    std::atomic<double> uiBpm { 120.0 }, uiPpq { 0.0 };
+    std::atomic<bool> uiPlaying { false };
+    std::atomic<int> uiEvent { -1 };
+    std::atomic<float> uiPeak { 0.0f };
+
+    // ── Test hooks ─────────────────────────────────────────────────────────
+    ac::ChopEngine& engineForTest() { return engine; }
+    void collectGarbage();
+
+private:
+    juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    void parameterChanged (const juce::String&, float) override { triggerAsyncUpdate(); }
+    void handleAsyncUpdate() override { regenerateIfNeeded(); collectGarbage(); }
+    void publish (ac::Snapshot::Ptr s);
+    ac::Snapshot::Ptr copyCurrent() const;
+    ac::EngineParams readParams() const;
+    friend class StretchWorker;
+    void runStretch();
+
+    std::atomic<float>* pStyle = nullptr; std::atomic<float>* pBars = nullptr; std::atomic<float>* pPitch = nullptr;
+    std::atomic<float>* pTone = nullptr; std::atomic<float>* pSwing = nullptr; std::atomic<float>* pGate = nullptr;
+    std::atomic<float>* pSpace = nullptr; std::atomic<float>* pMix = nullptr; std::atomic<float>* pSync = nullptr;
+
+    juce::CriticalSection editLock;              // writers (message thread, stretch worker, setState)
+    mutable juce::SpinLock swapLock;             // guards `current` (the audio thread only try-locks)
+    ac::Snapshot::Ptr current;
+    ac::Snapshot::Ptr active;                    // audio thread's copy
+    juce::CriticalSection garbageLock;
+    juce::ReferenceCountedArray<ac::Snapshot> garbage;
+    juce::ReferenceCountedArray<ac::AudioData> dataGarbage;
+
+    ac::ChopEngine engine;
+    double sr = 44100.0;
+    double freePpq = 0.0;
+    std::atomic<double> stretchRequest { 0.0 };
+    std::unique_ptr<juce::Thread> worker;
+    std::array<int, 16> held {}; int numHeld = 0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoChopAudioProcessor)
+};

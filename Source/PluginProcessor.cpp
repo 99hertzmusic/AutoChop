@@ -1,0 +1,539 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <cmath>
+
+static constexpr int stateMagic = 0x31484341;   // "ACH1"
+static constexpr double q24 = 8388607.0;
+
+// Background thread: time-stretches the loop when the host tempo changes (STRETCH mode).
+class StretchWorker : public juce::Thread
+{
+public:
+    explicit StretchWorker (AutoChopAudioProcessor& p) : juce::Thread ("AutoChop stretch"), proc (p) {}
+    void run() override
+    {
+        while (! threadShouldExit())
+            if (wait (250) && ! threadShouldExit())
+                proc.runStretch();
+    }
+private:
+    AutoChopAudioProcessor& proc;
+};
+
+AutoChopAudioProcessor::AutoChopAudioProcessor()
+    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "AutoChopState", createParameterLayout())
+{
+    pStyle = apvts.getRawParameterValue ("style");
+    pBars  = apvts.getRawParameterValue ("bars");
+    pPitch = apvts.getRawParameterValue ("pitch");
+    pTone  = apvts.getRawParameterValue ("tone");
+    pSwing = apvts.getRawParameterValue ("swing");
+    pGate  = apvts.getRawParameterValue ("gate");
+    pSpace = apvts.getRawParameterValue ("space");
+    pMix   = apvts.getRawParameterValue ("mix");
+    pSync  = apvts.getRawParameterValue ("sync");
+    apvts.addParameterListener ("style", this);
+    apvts.addParameterListener ("bars", this);
+
+    current = new ac::Snapshot();
+    garbage.add (current);
+    setLicenceInfo (licence.check());
+    engine.prepare (sr);
+    worker = std::make_unique<StretchWorker> (*this);
+    worker->startThread (juce::Thread::Priority::low);
+}
+
+AutoChopAudioProcessor::~AutoChopAudioProcessor()
+{
+    cancelPendingUpdate();
+    apvts.removeParameterListener ("style", this);
+    apvts.removeParameterListener ("bars", this);
+    worker->signalThreadShouldExit();
+    worker->notify();
+    worker->stopThread (10000);
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::createParameterLayout()
+{
+    using namespace juce;
+    AudioProcessorValueTreeState::ParameterLayout l;
+    auto id = [] (const char* s) { return ParameterID { s, 1 }; };
+    auto pct = AudioParameterFloatAttributes().withLabel ("%");
+
+    l.add (std::make_unique<AudioParameterChoice> (id ("style"), "Style",
+               StringArray { "Deep House", "Stutter House", "UK Garage", "Future Pop", "Ambient" }, ac::deepHouse));
+    l.add (std::make_unique<AudioParameterChoice> (id ("bars"), "Bars", StringArray { "1 Bar", "2 Bars", "4 Bars" }, ac::defaultBarsIdx));
+    l.add (std::make_unique<AudioParameterFloat> (id ("pitch"), "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,
+               AudioParameterFloatAttributes().withLabel ("st")
+                   .withStringFromValueFunction ([] (float v, int) { return (v > 0.5f ? "+" : "") + String (roundToInt (v)); })));
+    l.add (std::make_unique<AudioParameterFloat> (id ("tone"), "Tone", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, pct));
+    l.add (std::make_unique<AudioParameterFloat> (id ("swing"), "Swing", NormalisableRange<float> (50.0f, 75.0f, 0.5f), ac::styleSwing (ac::deepHouse), pct));
+    l.add (std::make_unique<AudioParameterFloat> (id ("gate"), "Gate", NormalisableRange<float> (10.0f, 100.0f, 1.0f), 100.0f, pct));
+    l.add (std::make_unique<AudioParameterFloat> (id ("space"), "Space", NormalisableRange<float> (0.0f, 100.0f, 1.0f), ac::styleSpace (ac::deepHouse), pct));
+    l.add (std::make_unique<AudioParameterFloat> (id ("mix"), "Mix", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 100.0f, pct));
+    l.add (std::make_unique<AudioParameterChoice> (id ("sync"), "Tempo Sync", StringArray { "Stretch", "Varispeed", "Off" }, ac::syncStretch));
+    return l;
+}
+
+bool AutoChopAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo()) return false;
+    return layouts.getMainInputChannelSet().isDisabled();
+}
+
+void AutoChopAudioProcessor::prepareToPlay (double sampleRate, int)
+{
+    sr = sampleRate > 0 ? sampleRate : 44100.0;
+    engine.prepare (sr);
+    freePpq = 0.0;
+}
+
+ac::EngineParams AutoChopAudioProcessor::readParams() const
+{
+    ac::EngineParams p;
+    p.pitch = pPitch->load(); p.tone = pTone->load(); p.swing = pSwing->load(); p.gate = pGate->load();
+    p.space = pSpace->load(); p.mix = pMix->load(); p.sync = juce::jlimit (0, ac::numSync - 1, (int) pSync->load());
+    return p;
+}
+
+void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+
+    // MIDI in only transposes (held note vs middle C). Nothing is ever passed on or generated.
+    for (const auto m : midi)
+    {
+        const auto msg = m.getMessage();
+        if (msg.isNoteOn())
+        {
+            if (numHeld < (int) held.size()) held[(size_t) numHeld++] = msg.getNoteNumber();
+        }
+        else if (msg.isNoteOff())
+        {
+            for (int i = 0; i < numHeld; ++i)
+                if (held[(size_t) i] == msg.getNoteNumber()) { for (int j = i; j < numHeld - 1; ++j) held[(size_t) j] = held[(size_t) j + 1]; --numHeld; break; }
+        }
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff()) numHeld = 0;
+    }
+    midi.clear();
+    buffer.clear();
+
+    {
+        const juce::SpinLock::ScopedTryLockType lk (swapLock);
+        if (lk.isLocked() && active != current) active = current;
+    }
+
+    // Transport
+    double bpm = 120.0, ppq = 0.0;
+    bool playing = false;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            if (auto b = pos->getBpm()) bpm = *b;
+            if (auto p = pos->getPpqPosition()) ppq = *p;
+            else if (auto t = pos->getTimeInSeconds()) ppq = *t * bpm / 60.0;
+            playing = pos->getIsPlaying();
+        }
+    if (wrapperType == wrapperType_Standalone)
+    {
+        // No DAW transport: run a 120 BPM clock so the pattern always plays.
+        playing = true; bpm = 120.0; ppq = freePpq;
+        freePpq += n * bpm / (60.0 * sr);
+    }
+    bpm = juce::jlimit (20.0, 400.0, bpm);
+    uiBpm.store (bpm); uiPpq.store (ppq); uiPlaying.store (playing && unlocked.load());
+
+    if (! ac::gate::audioAllowed (unlocked.load()))
+    {
+        uiEvent.store (-1); uiPeak.store (0.0f);
+        return;   // no trial / key: silence
+    }
+
+    auto p = readParams();
+    p.transpose = numHeld > 0 ? juce::jlimit (-24, 24, held[(size_t) numHeld - 1] - 60) : 0;
+
+    const ac::Snapshot* s = active.get();
+    if (p.sync == ac::syncStretch && s != nullptr && s->hasAudio() && std::abs (s->stretchedBpm - bpm) >= 0.05
+        && std::abs (stretchRequest.load() - bpm) > 1.0e-9)
+    {
+        stretchRequest.store (bpm);
+        worker->notify();
+    }
+
+    if (buffer.getNumChannels() >= 2)
+        engine.process (s, p, buffer.getWritePointer (0), buffer.getWritePointer (1), n, ppq, bpm, playing);
+    else if (buffer.getNumChannels() == 1)
+    {
+        // Mono out: render stereo in small pieces into a stack scratch, then fold down.
+        float l[256], r[256];
+        for (int done = 0; done < n;)
+        {
+            const int m = juce::jmin (256, n - done);
+            engine.process (s, p, l, r, m, ppq + done * bpm / (60.0 * sr), bpm, playing);
+            for (int i = 0; i < m; ++i) buffer.setSample (0, done + i, 0.5f * (l[i] + r[i]));
+            done += m;
+        }
+    }
+    uiEvent.store (playing ? engine.playingEvent() : -1);
+    uiPeak.store (buffer.getMagnitude (0, n));
+}
+
+// ── Snapshots ─────────────────────────────────────────────────────────────────
+ac::Snapshot::Ptr AutoChopAudioProcessor::getSnapshot() const
+{
+    const juce::SpinLock::ScopedLockType lk (swapLock);
+    return current;
+}
+
+ac::Snapshot::Ptr AutoChopAudioProcessor::copyCurrent() const
+{
+    auto c = getSnapshot();
+    ac::Snapshot::Ptr s (new ac::Snapshot());
+    if (c != nullptr) *s = *c;
+    return s;
+}
+
+void AutoChopAudioProcessor::publish (ac::Snapshot::Ptr s)
+{
+    {
+        const juce::ScopedLock gl (garbageLock);
+        garbage.add (s);
+        if (s->source != nullptr) dataGarbage.addIfNotAlreadyThere (s->source);
+        if (s->stretched != nullptr) dataGarbage.addIfNotAlreadyThere (s->stretched);
+    }
+    {
+        const juce::SpinLock::ScopedLockType lk (swapLock);
+        current = s;
+    }
+    collectGarbage();
+}
+
+void AutoChopAudioProcessor::collectGarbage()
+{
+    // Anything only the garbage list still holds is safe to free here (never on the audio thread).
+    const juce::ScopedLock gl (garbageLock);
+    for (int i = garbage.size(); --i >= 0;)
+        if (garbage.getObjectPointerUnchecked (i)->getReferenceCount() == 1) garbage.remove (i);
+    for (int i = dataGarbage.size(); --i >= 0;)
+        if (dataGarbage.getObjectPointerUnchecked (i)->getReferenceCount() == 1) dataGarbage.remove (i);
+}
+
+// ── Loading ───────────────────────────────────────────────────────────────────
+bool AutoChopAudioProcessor::loadFile (const juce::File& f, juce::String& error)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
+    if (r == nullptr) { error = "CAN'T READ THAT FILE (WAV OR AIFF)"; return false; }
+    if (r->sampleRate <= 0 || r->lengthInSamples < 1000) { error = "THAT FILE IS EMPTY"; return false; }
+    const int ch = (int) juce::jlimit (1u, 2u, r->numChannels);
+    const int len = (int) juce::jmin ((juce::int64) (ac::maxSourceSeconds * r->sampleRate), r->lengthInSamples);
+    juce::AudioBuffer<float> b (ch, len);
+    r->read (&b, 0, len, 0, true, ch > 1);
+    if (! loadAudio (b, r->sampleRate, f.getFileName(), f.getFullPathName())) { error = "NO VOCAL FOUND IN THAT FILE"; return false; }
+    return true;
+}
+
+bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, double rate, const juce::String& name,
+                                        const juce::String& path, std::optional<uint32_t> seed)
+{
+    const int ch = juce::jlimit (1, 2, in.getNumChannels());
+    const int len = juce::jmin (in.getNumSamples(), (int) (ac::maxSourceSeconds * rate));
+    if (len < 1000 || rate <= 0) return false;
+
+    ac::AudioData::Ptr src (new ac::AudioData());
+    src->rate = rate;
+    src->buf.setSize (ch, len);
+    float peak = 0.0f;
+    for (int c = 0; c < ch; ++c)
+        for (int i = 0; i < len; ++i)
+        {
+            // 24-bit so a saved session (which embeds the audio as 24-bit) restores bit-exact.
+            const double v = std::round (juce::jlimit (-1.0, 1.0, (double) in.getSample (c, i)) * q24);
+            const float x = (float) (v / q24) + 0.0f;   // + 0 turns -0 into 0 (bit-exact restore)
+            src->buf.setSample (c, i, x);
+            peak = juce::jmax (peak, std::abs (x));
+        }
+    if (peak < 1.0e-4f) return false;
+
+    double bpm = ac::bpmFromFilename (name);
+    if (bpm <= 0.0) bpm = ac::estimateLoopBpm (src->buf, rate);
+    if (bpm <= 0.0) bpm = 120.0;
+    auto slices = ac::sliceAudio (src->buf, rate, bpm);
+    if (slices.empty()) return false;
+
+    const juce::ScopedLock el (editLock);
+    ac::Snapshot::Ptr s (new ac::Snapshot());
+    s->source = src;
+    s->slices = std::move (slices);
+    s->detectedBpm = s->loopBpm = bpm;
+    s->loopBeats = ac::loopBeatsFor (len, rate, bpm);
+    s->norm = juce::jlimit (0.25f, 8.0f, 0.56f / peak);   // loudest peak at -5 dBFS: headroom for SPACE
+    s->name = name; s->path = path;
+    const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
+    s->pattern = ac::generatePattern (s->slices, rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd);
+    publish (s);
+    return true;
+}
+
+void AutoChopAudioProcessor::chop() { chopWithSeed ((uint32_t) juce::Random::getSystemRandom().nextInt()); }
+
+void AutoChopAudioProcessor::chopWithSeed (uint32_t seed)
+{
+    const juce::ScopedLock el (editLock);
+    auto s = copyCurrent();
+    if (! s->hasAudio()) return;
+    s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed);
+    publish (s);
+}
+
+void AutoChopAudioProcessor::regenerateIfNeeded()
+{
+    const juce::ScopedLock el (editLock);
+    auto c = getSnapshot();
+    if (c == nullptr || ! c->hasAudio()) return;
+    const int style = juce::jlimit (0, ac::numStyles - 1, (int) pStyle->load());
+    const int bars = ac::barsFor ((int) pBars->load());
+    if (c->pattern.style == style && c->pattern.bars == bars && c->pattern.numSlices == (int) c->slices.size()) return;
+    auto s = copyCurrent();
+    s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed);
+    publish (s);
+}
+
+void AutoChopAudioProcessor::setLoopBpm (double bpm)
+{
+    const juce::ScopedLock el (editLock);
+    auto s = copyCurrent();
+    if (! s->hasAudio()) return;
+    s->loopBpm = bpm > 0.0 ? juce::jlimit (40.0, 250.0, bpm) : s->detectedBpm;
+    s->loopBeats = ac::loopBeatsFor (s->source->buf.getNumSamples(), s->source->rate, s->loopBpm);
+    s->stretched = nullptr; s->stretchedBpm = 0.0;
+    stretchRequest.store (0.0);
+    publish (s);
+}
+
+bool AutoChopAudioProcessor::ensureStretched (double hostBpm)
+{
+    auto c = getSnapshot();
+    if (c == nullptr || ! c->hasAudio()) return false;
+    if (c->stretched != nullptr && std::abs (c->stretchedBpm - hostBpm) < 0.05) return true;
+    ac::AudioData::Ptr st (new ac::AudioData());
+    st->rate = c->source->rate;
+    ac::stretch (c->source->buf, c->source->rate, c->loopBpm / hostBpm, st->buf);
+
+    const juce::ScopedLock el (editLock);
+    auto now = getSnapshot();
+    if (now->source != c->source || std::abs (now->loopBpm - c->loopBpm) > 1.0e-9) return false;   // loop changed meanwhile
+    auto s = copyCurrent();
+    s->stretched = st; s->stretchedBpm = hostBpm;
+    publish (s);
+    return true;
+}
+
+void AutoChopAudioProcessor::runStretch()
+{
+    const double bpm = stretchRequest.load();
+    if (bpm > 0.0) ensureStretched (bpm);
+}
+
+// ── Render ────────────────────────────────────────────────────────────────────
+double AutoChopAudioProcessor::renderBpm() const  { return uiBpm.load(); }
+double AutoChopAudioProcessor::renderRate() const { return getSampleRate() > 0 ? getSampleRate() : 44100.0; }
+
+bool AutoChopAudioProcessor::render (juce::AudioBuffer<float>& out, double rate, double bpm)
+{
+    if (! ac::gate::audioAllowed (unlocked.load())) return false;
+    auto p = readParams();
+    if (p.sync == ac::syncStretch) ensureStretched (bpm);
+    auto s = getSnapshot();
+    if (! s->hasAudio() || s->pattern.events.empty()) return false;
+
+    ac::ChopEngine e;
+    e.prepare (rate);
+    const double loopBeats = s->pattern.bars * 4.0;
+    const double bps = bpm / (60.0 * rate);
+    const auto cycle1 = (juce::int64) std::ceil (loopBeats / bps - 1.0e-6);
+    const auto len = (int) std::llround (loopBeats / bps);
+    const auto total = cycle1 + len;
+    juce::AudioBuffer<float> tmp (2, (int) total);
+    for (juce::int64 pos = 0; pos < total; pos += 512)
+    {
+        const int m = (int) juce::jmin ((juce::int64) 512, total - pos);
+        e.process (s.get(), p, tmp.getWritePointer (0, (int) pos), tmp.getWritePointer (1, (int) pos), m, (double) pos * bps, bpm, true);
+    }
+    out.setSize (2, len);
+    for (int c = 0; c < 2; ++c) out.copyFrom (c, 0, tmp, c, (int) cycle1, len);
+    return true;
+}
+
+juce::String AutoChopAudioProcessor::suggestedFileName() const
+{
+    auto s = getSnapshot();
+    const auto base = s->name.isNotEmpty() ? juce::File::createFileWithoutCheckingPath ("/" + s->name).getFileNameWithoutExtension() : juce::String ("Vocal");
+    const auto style = juce::String (ac::styleName (s->pattern.style)).toLowerCase();
+    return juce::File::createLegalFileName ("AutoChop " + base + " " + style.substring (0, 1).toUpperCase() + style.substring (1)
+                                            + " " + juce::String (juce::roundToInt (renderBpm())) + "bpm " + juce::String (s->pattern.seed % 10000) + ".wav");
+}
+
+juce::File AutoChopAudioProcessor::renderToFile (const juce::File& target, juce::String& error)
+{
+    juce::AudioBuffer<float> out;
+    const double rate = renderRate();
+    if (! render (out, rate, renderBpm())) { error = unlocked.load() ? "LOAD A VOCAL FIRST" : "START YOUR TRIAL TO EXPORT"; return {}; }
+    target.getParentDirectory().createDirectory();
+    target.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> os (target.createOutputStream());
+    if (os == nullptr) { error = "CAN'T WRITE THERE"; return {}; }
+    auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions().withSampleRate (rate).withNumChannels (2).withBitsPerSample (24));
+    if (w == nullptr) { error = "CAN'T WRITE WAV"; return {}; }
+    w->writeFromAudioSampleBuffer (out, 0, out.getNumSamples());
+    w.reset();
+    return target;
+}
+
+// ── State ─────────────────────────────────────────────────────────────────────
+static juce::String floatBits (float f) { uint32_t u; std::memcpy (&u, &f, 4); return juce::String::toHexString ((int) u); }
+static float bitsFloat (const juce::String& s) { const uint32_t u = (uint32_t) s.getHexValue32(); float f; std::memcpy (&f, &u, 4); return f; }
+
+void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    state.removeChild (state.getChildWithName ("Chop"), nullptr);
+    auto s = getSnapshot();
+    juce::ValueTree chopTree ("Chop");
+    juce::MemoryBlock audioBlob;
+    if (s->hasAudio())
+    {
+        const auto& b = s->source->buf;
+        chopTree.setProperty ("name", s->name, nullptr);
+        chopTree.setProperty ("path", s->path, nullptr);
+        chopTree.setProperty ("rate", s->source->rate, nullptr);
+        chopTree.setProperty ("channels", b.getNumChannels(), nullptr);
+        chopTree.setProperty ("frames", b.getNumSamples(), nullptr);
+        chopTree.setProperty ("loopBpm", s->loopBpm, nullptr);
+        chopTree.setProperty ("detectedBpm", s->detectedBpm, nullptr);
+        chopTree.setProperty ("norm", floatBits (s->norm), nullptr);
+        juce::String sl;
+        for (auto& x : s->slices) sl << x.start << "," << x.end << "," << floatBits (x.rms) << "," << floatBits (x.peak) << ";";
+        chopTree.setProperty ("slices", sl, nullptr);
+        chopTree.setProperty ("pattern", s->pattern.toString(), nullptr);
+
+        juce::MemoryOutputStream mo (audioBlob, false);
+        {
+            juce::GZIPCompressorOutputStream gz (mo, 6);
+            std::vector<uint8_t> row ((size_t) b.getNumChannels() * 3);
+            for (int i = 0; i < b.getNumSamples(); ++i)
+            {
+                for (int c = 0; c < b.getNumChannels(); ++c)
+                {
+                    const int v = (int) std::lround ((double) b.getSample (c, i) * q24);
+                    row[(size_t) c * 3] = (uint8_t) (v & 0xff); row[(size_t) c * 3 + 1] = (uint8_t) ((v >> 8) & 0xff); row[(size_t) c * 3 + 2] = (uint8_t) ((v >> 16) & 0xff);
+                }
+                gz.write (row.data(), row.size());
+            }
+            gz.flush();
+        }
+    }
+    state.appendChild (chopTree, nullptr);
+
+    juce::MemoryBlock xmlBlock;
+    if (auto xml = state.createXml()) copyXmlToBinary (*xml, xmlBlock);
+    juce::MemoryOutputStream out (destData, false);
+    out.writeInt (stateMagic);
+    out.writeInt (1);
+    out.writeInt64 ((juce::int64) xmlBlock.getSize());
+    out.write (xmlBlock.getData(), xmlBlock.getSize());
+    out.writeInt64 ((juce::int64) audioBlob.getSize());
+    out.write (audioBlob.getData(), audioBlob.getSize());
+}
+
+void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    if (data == nullptr || sizeInBytes <= 0) return;
+    std::unique_ptr<juce::XmlElement> xml;
+    juce::MemoryBlock audioBlob;
+    juce::MemoryInputStream in (data, (size_t) sizeInBytes, false);
+    if (sizeInBytes >= 24 && in.readInt() == stateMagic)
+    {
+        in.readInt();   // version
+        const auto xs = in.readInt64();
+        if (xs <= 0 || xs > in.getNumBytesRemaining()) return;
+        juce::MemoryBlock xb;
+        in.readIntoMemoryBlock (xb, (juce::pointer_sized_int) xs);
+        xml = getXmlFromBinary (xb.getData(), (int) xb.getSize());
+        const auto as = in.readInt64();
+        if (as > 0 && as <= in.getNumBytesRemaining()) in.readIntoMemoryBlock (audioBlob, (juce::pointer_sized_int) as);
+    }
+    else
+        xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
+
+    auto tree = juce::ValueTree::fromXml (*xml);
+    const auto chopTree = tree.getChildWithName ("Chop");
+    tree.removeChild (chopTree, nullptr);
+
+    // Restore the loop, slices and pattern exactly as saved (nothing is re-detected or re-rolled).
+    ac::Snapshot::Ptr s (new ac::Snapshot());
+    const int ch = (int) chopTree.getProperty ("channels", 0), frames = (int) chopTree.getProperty ("frames", 0);
+    const double rate = (double) chopTree.getProperty ("rate", 0.0);
+    if (chopTree.isValid() && ch >= 1 && ch <= 2 && frames > 0 && rate > 0 && audioBlob.getSize() > 0)
+    {
+        juce::MemoryInputStream mi (audioBlob, false);
+        juce::GZIPDecompressorInputStream gz (mi);
+        juce::MemoryBlock raw;
+        gz.readIntoMemoryBlock (raw);
+        if ((juce::int64) raw.getSize() == (juce::int64) frames * ch * 3)
+        {
+            ac::AudioData::Ptr src (new ac::AudioData());
+            src->rate = rate;
+            src->buf.setSize (ch, frames);
+            const auto* p = static_cast<const uint8_t*> (raw.getData());
+            for (int i = 0; i < frames; ++i)
+                for (int c = 0; c < ch; ++c)
+                {
+                    const uint8_t* q = p + ((size_t) i * (size_t) ch + (size_t) c) * 3;
+                    int v = q[0] | (q[1] << 8) | (q[2] << 16);
+                    if (v & 0x800000) v |= ~0xffffff;
+                    src->buf.setSample (c, i, (float) (v / q24));
+                }
+            s->source = src;
+            s->name = chopTree["name"].toString();
+            s->path = chopTree["path"].toString();
+            s->loopBpm = (double) chopTree.getProperty ("loopBpm", 120.0);
+            s->detectedBpm = (double) chopTree.getProperty ("detectedBpm", s->loopBpm);
+            s->loopBeats = ac::loopBeatsFor (frames, rate, s->loopBpm);
+            s->norm = bitsFloat (chopTree["norm"].toString());
+            if (! (s->norm > 0.0f && s->norm < 100.0f)) s->norm = 1.0f;
+            for (auto& tok : juce::StringArray::fromTokens (chopTree["slices"].toString(), ";", ""))
+            {
+                auto f = juce::StringArray::fromTokens (tok, ",", "");
+                if (f.size() != 4) continue;
+                ac::Slice x; x.start = f[0].getIntValue(); x.end = f[1].getIntValue(); x.rms = bitsFloat (f[2]); x.peak = bitsFloat (f[3]);
+                if (x.start >= 0 && x.end <= frames && x.end > x.start) s->slices.push_back (x);
+            }
+            if (s->slices.empty()) s->slices = ac::sliceAudio (src->buf, rate, s->loopBpm);
+            s->pattern = ac::Pattern::fromString (chopTree["pattern"].toString());
+            bool ok = s->pattern.bars > 0;
+            for (auto& e : s->pattern.events) if (e.slice >= (int) s->slices.size()) ok = false;
+            if (! ok)
+            {
+                const auto styleIdx = (int) tree.getChildWithProperty ("id", "style").getProperty ("value", 0);
+                s->pattern = ac::generatePattern (s->slices, rate, styleIdx, 2, s->pattern.seed);
+            }
+        }
+    }
+    {
+        const juce::ScopedLock el (editLock);
+        publish (s);
+    }
+    apvts.replaceState (tree);
+}
+
+juce::AudioProcessorEditor* AutoChopAudioProcessor::createEditor() { return new AutoChopAudioProcessorEditor (*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new AutoChopAudioProcessor(); }
