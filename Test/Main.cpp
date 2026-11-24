@@ -582,6 +582,7 @@ int main (int argc, char** argv)
 
     std::printf ("\n%s: %d failure(s)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);
     hztest::runLicenceTests<ACP> ("autochop", [] (ACP& p) { return p.unlocked.load(); });
+    hztest::renderLicenceStates<ACP> ("autochop", outDir);
     const int licFail = hztest::finish();
     return (failures == 0 && licFail == 0) ? 0 : 1;
 }

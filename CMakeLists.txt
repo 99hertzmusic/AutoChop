@@ -62,7 +62,7 @@ target_compile_definitions(AutoChop PUBLIC
 target_compile_features(AutoChop PUBLIC cxx_std_17)
 
 target_link_libraries(AutoChop
-    PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp
+    PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 # Offline test: slicing, grid timing, clicks, determinism, state, render = realtime, licence, no MIDI, demos, UI snapshots (not shipped)
@@ -73,5 +73,5 @@ if(AUTOCHOP_BUILD_TEST)
     target_compile_definitions(AutoChopTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
         AUTOCHOP_TEST=1 JucePlugin_VersionString="1.0.0" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoChopTest PRIVATE cxx_std_17)
-    target_link_libraries(AutoChopTest PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+    target_link_libraries(AutoChopTest PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 endif()
