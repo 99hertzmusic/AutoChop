@@ -28,6 +28,7 @@ class ProPanel : public juce::Component
 public:
     explicit ProPanel (AutoChopAudioProcessor& p);
     void show (const juce::String& reason);
+    void licenceChanged();   // the processor's licence changed (another instance, trial expiry): redraw if open
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent& e) override;   // click outside the card closes it
@@ -41,7 +42,7 @@ private:
     juce::TextEditor emailBox, keyBox;
     juce::ToggleButton subscribe { "Send me tips and offers" };
     juce::TextButton trialButton { "START 7-DAY FREE TRIAL" }, unlockButton { "UNLOCK" },
-                     buyButton { "BUY AUTOCHOP" }, closeButton { "CLOSE" };
+                     buyButton { "UPGRADE" }, closeButton { "CLOSE" };
 };
 
 // The hero screen: waveform with slice markers, the pattern lane under it, and the playhead.
@@ -130,6 +131,7 @@ private:
     bool flashError = false;
     int flashTicks = 0;
     bool shownLockedPanel = false;
+    int seenLicenceVersion = -1;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoChopAudioProcessorEditor)
 };

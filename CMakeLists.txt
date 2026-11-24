@@ -71,7 +71,7 @@ if(AUTOCHOP_BUILD_TEST)
     juce_add_console_app(AutoChopTest PRODUCT_NAME "AutoChopTest")
     target_sources(AutoChopTest PRIVATE Test/Main.cpp ${AUTOCHOP_SOURCES})
     target_compile_definitions(AutoChopTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOCHOP_TEST=1 JucePlugin_VersionString="1.0.0")
+        AUTOCHOP_TEST=1 JucePlugin_VersionString="1.0.0" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoChopTest PRIVATE cxx_std_17)
     target_link_libraries(AutoChopTest PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

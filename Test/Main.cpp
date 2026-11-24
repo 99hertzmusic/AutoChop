@@ -12,6 +12,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
+#include "LicenceTests.h"
 #include <cmath>
 
 using ACP = AutoChopAudioProcessor;
@@ -27,7 +28,9 @@ static void check (bool ok, const juce::String& what)
 static const char* vocalStems[] = { "90s-piano-house-15", "gta6-03-prospa-rum-coke", "gta6-04-miami-1980s" };
 static juce::String vocalPath (int v)
 {
-    return juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+    // $HOME, not the user home dir: the licence tests run with CFFIXED_USER_HOME pointing at a scratch folder.
+    const char* home = std::getenv ("HOME");
+    return (home != nullptr ? juce::File (juce::String (home)) : juce::File::getSpecialLocation (juce::File::userHomeDirectory))
         .getChildFile ("99hertz/ads/how-to-make/out/stems").getChildFile (vocalStems[v]).getChildFile ("vocal.wav").getFullPathName();
 }
 static const char* vocalNames[] = { "90s-piano-house", "prospa-rum-coke", "miami-1980s" };
@@ -500,6 +503,15 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-7-pro-empty.png", hz::LicenceInfo::pro, nullptr, false, nullptr);
     snap ("ui-8-trial-ended-panel.png", hz::LicenceInfo::trialExpired, "", true, nullptr);
     snap ("ui-9-pro-panel.png", hz::LicenceInfo::pro, "", true, nullptr);
+    // Licence states (Launch prep renders)
+    snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, true, nullptr);
+    snap ("licence-2-free-panel.png", hz::LicenceInfo::none, "", true, nullptr);
+    snap ("licence-3-trial.png", hz::LicenceInfo::trial, nullptr, true, nullptr);
+    snap ("licence-4-trial-panel.png", hz::LicenceInfo::trial, "", true, nullptr);
+    snap ("licence-5-trial-ended.png", hz::LicenceInfo::trialExpired, nullptr, true, nullptr);
+    snap ("licence-6-trial-ended-panel.png", hz::LicenceInfo::trialExpired, "", true, nullptr);
+    snap ("licence-7-licensed.png", hz::LicenceInfo::pro, nullptr, true, nullptr);
+    snap ("licence-8-licensed-panel.png", hz::LicenceInfo::pro, "", true, nullptr);
 }
 
 
@@ -558,7 +570,7 @@ int main (int argc, char** argv)
         if (! arg.containsChar ('=')) continue;
         const auto name = arg.upToFirstOccurrenceOf ("=", false, false);
         const auto info = hz::Licence::verify (arg.fromFirstOccurrenceOf ("=", false, false), ac::licenceProduct);
-        const char* kinds[] = { "none", "trial", "pro", "trialExpired", "invalid" };
+        const char* kinds[] = { "none", "trial", "pro", "trialExpired", "invalid", "saveFailed" };
         std::printf ("  key %-14s -> %-12s daysLeft=%d\n", name.toRawUTF8(), kinds[(int) info.kind], info.daysLeft());
         hz::LicenceInfo::Kind want = hz::LicenceInfo::invalid;
         if (name == "pro") want = hz::LicenceInfo::pro;
@@ -569,5 +581,7 @@ int main (int argc, char** argv)
     }
 
     std::printf ("\n%s: %d failure(s)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);
-    return failures == 0 ? 0 : 1;
+    hztest::runLicenceTests<ACP> ("autochop", [] (ACP& p) { return p.unlocked.load(); });
+    const int licFail = hztest::finish();
+    return (failures == 0 && licFail == 0) ? 0 : 1;
 }

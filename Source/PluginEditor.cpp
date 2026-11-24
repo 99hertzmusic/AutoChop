@@ -235,7 +235,7 @@ public:
         if (b.getProperties().contains ("pill"))
         {
             const bool warnCol = (bool) b.getProperties()["warn"];
-            g.setFont (Fonts::led (11.5f, 0.1f));
+            g.setFont (Fonts::led (11.0f, 0.06f));
             g.setColour (warnCol ? Pal::warn : Pal::accent);
             g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred);
             return;
@@ -335,8 +335,19 @@ ProPanel::ProPanel (AutoChopAudioProcessor& p) : proc (p)
     buyButton.onClick = [] { juce::URL (ac::buyUrl).launchInDefaultBrowser(); };
     unlockButton.onClick = [this]
     {
+        const auto pasted = hz::Licence::verify (keyBox.getText(), proc.licence.product);
         const auto info = proc.licence.apply (keyBox.getText());
-        if (info.unlocked())
+        if (info.kind == hz::LicenceInfo::saveFailed)
+        {
+            message = "COULDN'T SAVE YOUR KEY. EMAIL INFO@99HERTZ.COM";
+            messageIsError = true;
+        }
+        else if (pasted.kind == hz::LicenceInfo::trialExpired)
+        {
+            message = "THAT TRIAL KEY HAS ENDED";
+            messageIsError = true;
+        }
+        else if (info.unlocked())
         {
             proc.setLicenceInfo (info);
             message = info.kind == hz::LicenceInfo::pro ? "AUTOCHOP UNLOCKED. THANK YOU!" : "TRIAL UNLOCKED";
@@ -346,7 +357,7 @@ ProPanel::ProPanel (AutoChopAudioProcessor& p) : proc (p)
         }
         else
         {
-            message = info.kind == hz::LicenceInfo::trialExpired ? "THAT TRIAL KEY HAS ENDED" : "THAT KEY ISN'T VALID FOR AUTOCHOP";
+            message = "THAT KEY ISN'T VALID FOR AUTOCHOP";
             messageIsError = true;
         }
         refresh();
@@ -375,6 +386,11 @@ ProPanel::ProPanel (AutoChopAudioProcessor& p) : proc (p)
             safe->refresh();
         });
     };
+}
+
+void ProPanel::licenceChanged()
+{
+    if (isVisible()) refresh();
 }
 
 void ProPanel::show (const juce::String& why)
@@ -442,9 +458,9 @@ void ProPanel::paint (juce::Graphics& g)
 
     const auto k = proc.licenceInfo.kind;
     juce::String sub = reason;
-    if (k == hz::LicenceInfo::trial)             sub = "FREE TRIAL: " + juce::String (proc.licenceInfo.daysLeft()) + (proc.licenceInfo.daysLeft() == 1 ? " DAY LEFT" : " DAYS LEFT");
+    if (k == hz::LicenceInfo::trial)             sub = "FREE TRIAL: " + proc.licenceInfo.daysLeftText();
     else if (k == hz::LicenceInfo::trialExpired) sub = "YOUR FREE TRIAL HAS ENDED";
-    else if (k == hz::LicenceInfo::pro)          sub = "UNLOCKED FOR " + proc.licenceInfo.email.toUpperCase();
+    else if (k == hz::LicenceInfo::pro)          sub = "LICENSED TO " + proc.licenceInfo.email.toUpperCase();
     else if (sub.isEmpty())                      sub = "TRY AUTOCHOP FREE FOR 7 DAYS";
     g.setFont (Fonts::led (14.0f, 0.08f));
     glowText (g, sub, { x, c.getY() + 78.0f, w, 18.0f }, juce::Justification::centredLeft, k == hz::LicenceInfo::trialExpired ? Pal::warn : Pal::accent);
@@ -858,19 +874,13 @@ void AutoChopAudioProcessorEditor::renderBackground()
 void AutoChopAudioProcessorEditor::updateLicence()
 {
     const auto& li = proc.licenceInfo;
-    juce::String t; bool warnCol = false;
-    switch (li.kind)
-    {
-        case hz::LicenceInfo::trial:        t = "TRIAL: " + juce::String (li.daysLeft()) + (li.daysLeft() == 1 ? " DAY LEFT" : " DAYS LEFT"); break;
-        case hz::LicenceInfo::trialExpired: t = "TRIAL ENDED: GET A KEY"; warnCol = true; break;
-        case hz::LicenceInfo::pro:          t = "LICENSED"; break;
-        default:                            t = "LOCKED: START FREE TRIAL"; warnCol = true; break;
-    }
+    const auto t = li.buttonText();   // UPGRADE / TRIAL · N DAYS LEFT · UPGRADE / TRIAL ENDED · UPGRADE / LICENSED
+    const bool warnCol = ! li.unlocked();   // no free tier: locked = silent, so the pill stays amber
     if (licenceButton.getButtonText() != t || (bool) licenceButton.getProperties()["warn"] != warnCol || licenceButton.getWidth() == 0)
     {
         licenceButton.setButtonText (t);
         licenceButton.getProperties().set ("warn", warnCol);
-        const int w = (int) std::ceil (textWidth (Fonts::led (11.5f, 0.1f), t)) + 24;
+        const int w = (int) std::ceil (textWidth (Fonts::led (11.0f, 0.06f), t)) + 24;
         licenceButton.setBounds (padX, 88, w, 20);
         licenceButton.repaint();
     }
@@ -987,6 +997,12 @@ void AutoChopAudioProcessorEditor::timerCallback()
 {
     proc.collectGarbage();
     proc.regenerateIfNeeded();
+    if (const int v = proc.licenceVersion.load(); v != seenLicenceVersion)
+    {
+        seenLicenceVersion = v;   // another instance unlocked, a trial ended, or the panel saved a key
+        proPanel.licenceChanged();
+        repaint();
+    }
     updateLicence();
     if (! proc.unlocked.load() && ! shownLockedPanel) { proPanel.show ({}); shownLockedPanel = true; }
 
@@ -1031,6 +1047,16 @@ void AutoChopAudioProcessorEditor::timerCallback()
 void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
 {
     g.drawImage (background, getLocalBounds().toFloat());
+
+    // Licensed: the licence email in small print beside the LICENSED pill.
+    if (proc.licenceInfo.kind == hz::LicenceInfo::pro && proc.licenceInfo.email.isNotEmpty())
+    {
+        const auto lb = licenceButton.getBounds();
+        g.setFont (Fonts::silkMed (12.0f, 0.04f));
+        g.setColour (Pal::silkMid);
+        g.drawFittedText (proc.licenceInfo.email, { lb.getRight() + 8, lb.getY(), ledArea.getX() - lb.getRight() - 16, lb.getHeight() },
+                          juce::Justification::centredLeft, 1, 0.8f);
+    }
 
     // ── LED display ──
     {

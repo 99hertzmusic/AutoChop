@@ -40,6 +40,7 @@ AutoChopAudioProcessor::AutoChopAudioProcessor()
     current = new ac::Snapshot();
     garbage.add (current);
     setLicenceInfo (licence.check());
+    licenceWatcher = std::make_unique<hz::LicenceWatcher> (licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo (i); });
     engine.prepare (sr);
     worker = std::make_unique<StretchWorker> (*this);
     worker->startThread (juce::Thread::Priority::low);
