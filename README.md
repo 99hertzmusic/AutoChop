@@ -4,7 +4,7 @@ Drop a vocal loop into AutoChop. It finds the syllables, slices them and plays a
 
 Product page: https://99hertz.com/autochop
 
-AutoChop is an audio plugin (VST3 and AU on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8.
+AutoChop is an audio effect plugin (VST3 and AU on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8. AU: `aufx ACfx Hz99` (1.0 and 1.1 were the instrument `aumu ACop Hz99`; the code changed so the two never clash).
 
 Copyright (c) 2026 99 Hertz Limited
 

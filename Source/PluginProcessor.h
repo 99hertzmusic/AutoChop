@@ -10,12 +10,15 @@
 #include "ChopEngine.h"
 #include "Licence/Licence.h"
 
-// AutoChop: drop in a vocal loop, it slices it and plays chopped patterns in a style, locked to the
-// host tempo. Instrument with AUDIO output only: it never makes MIDI (held MIDI notes only transpose).
-// No free tier: without a trial or key it outputs silence (Features.h, ac::gate).
+// AutoChop (1.2: an audio EFFECT for a vocal track, no MIDI in or out).
+//   LIVE (default): the style's pattern runs over the incoming audio in time with the host.
+//   GRAB: records N bars of the track from the next bar line (or a dropped file), slices it by syllable
+//         and plays chopped patterns instead of the input.
+// No free tier: without a trial or key the input passes through untouched (Features.h, ac::gate).
 class AutoChopAudioProcessor : public juce::AudioProcessor,
                                private juce::AudioProcessorValueTreeState::Listener,
-                               private juce::AsyncUpdater
+                               private juce::AsyncUpdater,
+                               private juce::Timer
 {
 public:
     AutoChopAudioProcessor();
@@ -29,10 +32,25 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "AutoChop"; }
-    bool acceptsMidi() const override { return true; }      // optional: held notes transpose
+    bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }    // never: audio out only
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 4.0; }
+    enum Mode { live = 0, grab = 1 };
+    int mode() const { return juce::jlimit (0, 1, (int) pMode->load()); }
+    void setMode (int m) { setChoice ("mode", m); }
+    ac::Pattern& patternOf (ac::Snapshot& s) const { return mode() == live ? s.livePattern : s.pattern; }
+    const ac::Pattern& patternOf (const ac::Snapshot& s) const { return mode() == live ? s.livePattern : s.pattern; }
+
+    // ── GRAB from the track ────────────────────────────────────────────────
+    enum GrabState { grabIdle = 0, grabArmed, grabRecording, grabDone, grabCancelled };
+    bool armGrab();                              // message thread: GRAB pressed (again = cancel)
+    void cancelGrab();
+    void serviceGrab();                          // message thread (timer): a finished grab -> slices + pattern
+    std::atomic<int> grabState { grabIdle };
+    std::atomic<float> grabProgress { 0.0f };
+    std::atomic<int> grabBarsUi { 2 };
+    juce::String takeMessage() { const juce::SpinLock::ScopedLockType l (msgLock); auto m = pendingMessage; pendingMessage = {}; return m; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -56,7 +74,7 @@ public:
     // ── Loop + pattern (message thread) ────────────────────────────────────
     bool loadFile (const juce::File& f, juce::String& error);
     bool loadAudio (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name,
-                    const juce::String& path, std::optional<uint32_t> seed = {});
+                    const juce::String& path, std::optional<uint32_t> seed = {}, double knownBpm = 0.0);
     void chop();                                 // CHOP key: new random pattern in the current style
     void chopWithSeed (uint32_t seed);
     void regenerateIfNeeded();                   // style / bars changed -> same seed, new pattern
@@ -98,6 +116,20 @@ public:
 
 private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    void timerCallback() override { serviceGrab(); }
+    void say (const juce::String& m) { const juce::SpinLock::ScopedLockType l (msgLock); pendingMessage = m; }
+    juce::SpinLock msgLock;
+    juce::String pendingMessage;
+    // Grab (audio thread writes the buffer only while armed / recording; message thread owns it otherwise).
+    juce::AudioBuffer<float> grabBuf;
+    juce::int64 grabLen = 0, grabPos = 0;
+    double grabBpm = 0.0, grabNextPpq = 0.0, grabBeats = 8.0;
+    int grabBars = 2;
+    void runGrab (const juce::AudioBuffer<float>& in, int n, double ppq, double bpm, bool playing, double barBeats, std::optional<double> lastBar);
+    // Wet / passthrough crossfade (two smoothing stages): 0 = input untouched, 1 = AutoChop's output.
+    float wet = -1.0f, wetM = 0.0f, wetCoef = 0.01f;
+    int lastMode = -1;
+    std::vector<float> scratchL, scratchR, inCopyL, inCopyR;
     void parameterChanged (const juce::String&, float) override { triggerAsyncUpdate(); }
     void handleAsyncUpdate() override { regenerateIfNeeded(); collectGarbage(); }
     void publish (ac::Snapshot::Ptr s);
@@ -109,12 +141,11 @@ private:
     std::atomic<float>* pStyle = nullptr; std::atomic<float>* pBars = nullptr; std::atomic<float>* pPitch = nullptr;
     std::atomic<float>* pTone = nullptr; std::atomic<float>* pSwing = nullptr; std::atomic<float>* pGate = nullptr;
     std::atomic<float>* pSpace = nullptr; std::atomic<float>* pMix = nullptr; std::atomic<float>* pSync = nullptr;
-    std::atomic<float>* pMove = nullptr; std::atomic<float>* pMoveShape = nullptr;
+    std::atomic<float>* pMove = nullptr; std::atomic<float>* pMoveShape = nullptr; std::atomic<float>* pMode = nullptr;
 
-    struct UndoStep { std::vector<ac::Slice> slices; ac::Pattern pattern; };
-    std::vector<UndoStep> undoStack;             // message thread (under editLock)
+    std::vector<ac::Snapshot::Ptr> undoStack;    // message thread (under editLock): whole snapshots (audio is shared, not copied)
     void pushUndo (const ac::Snapshot& s);
-    bool applyEdit (bool undoable, const std::function<bool (ac::Snapshot&)>& change);
+    bool applyEdit (bool undoable, const std::function<bool (ac::Snapshot&)>& change, bool needsAudio = true);
     void setChoice (const char* id, int index);
     std::atomic<int> auditionReq { -1 };
 
@@ -131,7 +162,6 @@ private:
     double freePpq = 0.0;
     std::atomic<double> stretchRequest { 0.0 };
     std::unique_ptr<juce::Thread> worker;
-    std::array<int, 16> held {}; int numHeld = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoChopAudioProcessor)
 };

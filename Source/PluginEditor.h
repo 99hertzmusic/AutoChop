@@ -87,7 +87,7 @@ private:
     // Geometry from the last paint (mouse handling uses it).
     juce::Rectangle<float> waveR, laneR, minusR, plusR, undoR;
     int viewFrom = 0, viewLen = 1, laneSteps = 32;
-    std::vector<float> markerX;
+    std::vector<float> markerX, levels;
     Hit hover, press;
     bool dragStarted = false;
 };
@@ -213,9 +213,9 @@ private:
     void closeChop();
     void showMoveMenu();
 
-    SegmentControl barKeys, syncKeys;
+    SegmentControl modeKeys, barKeys, syncKeys;
     juce::TextButton loadButton { "LOAD" }, chopButton { "CHOP" }, saveButton { "SAVE WAV" },
-                     bpmDown { "-" }, bpmUp { "+" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
+                     grabButton { "RECORD" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
     ChopDisplay display;
     StyleScreen styleScreen;
     StyleBrowser browser;

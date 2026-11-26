@@ -1414,4 +1414,15 @@ bool moveChopToStep (Pattern& p, int eventIndex, int step)
     tidyPattern (p, p.numSlices);
     return true;
 }
+
+std::vector<Slice> liveSlices()
+{
+    std::vector<Slice> v;
+    for (int i = 0; i < 8; ++i)
+    {
+        Slice x; x.start = i * 12000; x.end = x.start + 12000; x.rms = 0.1f; x.peak = 0.3f;
+        v.push_back (x);
+    }
+    return v;
+}
 } // namespace ac

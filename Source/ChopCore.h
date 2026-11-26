@@ -102,6 +102,11 @@ struct Pattern
 
 Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed);
 
+// LIVE mode has no slices: patterns are made over 8 equal stand-in slices (only rhythm, repeats, pitch, pan,
+// length and reverse matter there; the same slice twice in a row = a repeat of what was just heard).
+inline constexpr double liveRate = 48000.0;
+std::vector<Slice> liveSlices();
+
 // Marks runs: the same slice (same direction) played again within one 16th of the last hit is a repeat.
 void annotateRepeats (Pattern& p);
 

@@ -490,9 +490,9 @@ void ProPanel::paint (juce::Graphics& g)
     g.setFont (Fonts::led (14.0f, 0.08f));
     glowText (g, sub, { x, c.getY() + 78.0f, w, 18.0f }, juce::Justification::centredLeft, k == hz::LicenceInfo::trialExpired ? Pal::warn : Pal::accent);
 
-    const char* feats[] = { "Drop in a vocal loop: it finds the syllables and slices it",
+    const char* feats[] = { "Put it on a vocal track: it chops what's playing, live",
                             "16 chop styles, from stutter house to jersey club",
-                            "Locks to your DAW tempo, with swing, gate and space",
+                            "Or GRAB a few bars and it slices them by syllable",
                             "Drag the result into your track as audio" };
     g.setFont (Fonts::silkMed (16.0f, 0.03f));
     for (int i = 0; i < 4; ++i)
@@ -507,7 +507,7 @@ void ProPanel::paint (juce::Graphics& g)
     g.setFont (Fonts::silkSemi (12.5f, 0.16f));
     g.setColour (Pal::silkMid);
     if (k == hz::LicenceInfo::none || k == hz::LicenceInfo::invalid)
-        g.drawText ("NO CARD NEEDED. IT STAYS SILENT UNTIL THE TRIAL OR A KEY IS ACTIVE.", juce::Rectangle<float> (x, c.getY() + 200.0f, w, 14.0f), juce::Justification::centredLeft);
+        g.drawText ("NO CARD NEEDED. YOUR TRACK PLAYS THROUGH UNTOUCHED UNTIL THEN.", juce::Rectangle<float> (x, c.getY() + 200.0f, w, 14.0f), juce::Justification::centredLeft);
     if (k == hz::LicenceInfo::needsActivation)
         g.drawText ("YOUR KEY IS SAVED. ONE CLICK TO ACTIVATE THIS COMPUTER.", juce::Rectangle<float> (x, c.getY() + 200.0f, w, 14.0f), juce::Justification::centredLeft);
     if (! proc.licenceInfo.isProKey())
@@ -567,14 +567,14 @@ int ChopDisplay::brush() const
     if (brushSlice >= 0 && brushSlice < (int) s->slices.size()) return brushSlice;
     // Default: the slice the pattern uses most (its hook).
     std::vector<int> n (s->slices.size(), 0);
-    for (auto& e : s->pattern.events) if (e.slice >= 0 && e.slice < (int) n.size()) ++n[(size_t) e.slice];
+    for (auto& e : proc.patternOf (*s).events) if (e.slice >= 0 && e.slice < (int) n.size()) ++n[(size_t) e.slice];
     return (int) (std::max_element (n.begin(), n.end()) - n.begin());
 }
 
 void ChopDisplay::selectEvent (int idx)
 {
     const auto s = proc.getSnapshot();
-    selectedTick = s != nullptr && idx >= 0 && idx < (int) s->pattern.events.size() ? s->pattern.events[(size_t) idx].tick : -1;
+    selectedTick = s != nullptr && idx >= 0 && idx < (int) proc.patternOf (*s).events.size() ? proc.patternOf (*s).events[(size_t) idx].tick : -1;
     repaint();
 }
 
@@ -587,11 +587,12 @@ ChopDisplay::Hit ChopDisplay::hitTest (juce::Point<float> pt) const
 {
     Hit h;
     const auto s = proc.getSnapshot();
-    if (s == nullptr || ! s->hasAudio()) return h;
-    if (minusR.contains (pt)) { h.zone = pillMinus; return h; }
-    if (plusR.contains (pt))  { h.zone = pillPlus; return h; }
+    const bool lv = proc.mode() == AutoChopAudioProcessor::live;
+    if (s == nullptr || (! lv && ! s->hasAudio())) return h;
+    if (! minusR.isEmpty() && minusR.contains (pt)) { h.zone = pillMinus; return h; }
+    if (! plusR.isEmpty() && plusR.contains (pt))  { h.zone = pillPlus; return h; }
     if (undoR.contains (pt))  { h.zone = pillUndo; return h; }
-    if (waveR.expanded (0.0f, 6.0f).contains (pt))
+    if (! lv && waveR.expanded (0.0f, 6.0f).contains (pt))
     {
         int best = -1; float bd = 5.0f;
         for (size_t i = 0; i < markerX.size(); ++i)
@@ -605,7 +606,7 @@ ChopDisplay::Hit ChopDisplay::hitTest (juce::Point<float> pt) const
     }
     if (laneR.expanded (0.0f, 4.0f).contains (pt))
     {
-        const auto& pat = s->pattern;
+        const auto& pat = proc.patternOf (*s);
         const float swing = proc.apvts.getRawParameterValue ("swing")->load();
         const float gate = proc.apvts.getRawParameterValue ("gate")->load();
         const float totalBeats = (float) pat.bars * 4.0f;
@@ -641,8 +642,9 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
     dragStarted = false;
     auto msg = [this] (const juce::String& t, bool err = false) { if (onMessage) onMessage (t, err); };
     const auto s = proc.getSnapshot();
-    if (s == nullptr || ! s->hasAudio()) return;
+    if (s == nullptr || (proc.mode() != AutoChopAudioProcessor::live && ! s->hasAudio())) return;
     const bool right = e.mods.isPopupMenu();
+    const auto& pat = proc.patternOf (*s);
     switch (press.zone)
     {
         case pillMinus: if (proc.setSliceCount ((int) s->slices.size() - 1)) msg (juce::String ((int) proc.getSnapshot()->slices.size()) + " SLICES: NEW PATTERN"); break;
@@ -672,14 +674,14 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
             else if (press.index >= 0) { brushSlice = press.index; proc.audition (press.index); }
             break;
         case chop:
-            if (right) { const int step = s->pattern.events[(size_t) press.index].tick / ac::ticksPerStep; proc.removeChops (step); selectedTick = -1; msg ("CHOP REMOVED"); press = {}; }
-            else selectedTick = s->pattern.events[(size_t) press.index].tick;
+            if (right) { const int step = pat.events[(size_t) press.index].tick / ac::ticksPerStep; proc.removeChops (step); selectedTick = -1; msg ("CHOP REMOVED"); press = {}; }
+            else selectedTick = pat.events[(size_t) press.index].tick;
             break;
         case lane:
             if (! right && proc.addChop (press.step, brush()))
             {
                 selectedTick = press.step * ac::ticksPerStep;
-                proc.audition (brush());
+                if (proc.mode() == AutoChopAudioProcessor::grab) proc.audition (brush());
             }
             break;
         case none: if (onCloseChop) onCloseChop(); break;
@@ -701,7 +703,8 @@ void ChopDisplay::mouseDrag (const juce::MouseEvent& e)
     {
         const auto s = proc.getSnapshot();
         int idx = -1;
-        for (size_t k = 0; k < s->pattern.events.size(); ++k) if (s->pattern.events[k].tick == selectedTick) idx = (int) k;
+        const auto& pat = proc.patternOf (*s);
+        for (size_t k = 0; k < pat.events.size(); ++k) if (pat.events[k].tick == selectedTick) idx = (int) k;
         const int step = juce::jlimit (0, laneSteps - 1, (int) std::floor ((e.position.x - laneR.getX()) / laneR.getWidth() * laneSteps));
         if (idx >= 0 && proc.moveChop (idx, step, ! dragStarted))
         {
@@ -762,18 +765,37 @@ void ChopDisplay::paint (juce::Graphics& g)
     minusR = plusR = undoR = waveR = laneR = {};
     markerX.clear();
 
-    if (s == nullptr || ! s->hasAudio())
+    const bool lv = proc.mode() == AutoChopAudioProcessor::live;
+    const int gs = proc.grabState.load();
+    const bool grabbing = gs == AutoChopAudioProcessor::grabArmed || gs == AutoChopAudioProcessor::grabRecording;
+    if (! lv && (grabbing || s == nullptr || ! s->hasAudio()))
     {
         g.setFont (Fonts::led (12.0f, 0.14f));
-        glowText (g, "NO LOOP LOADED", head, juce::Justification::centredLeft, Pal::accent.withAlpha (0.55f));
+        const int gb = grabbing ? proc.grabBarsUi.load() : ac::barsFor ((int) proc.apvts.getRawParameterValue ("bars")->load());
+        const juce::String bars = juce::String (gb) + (gb == 1 ? " BAR" : " BARS");
+        if (grabbing)
+        {
+            const bool rec = gs == AutoChopAudioProcessor::grabRecording;
+            glowText (g, "GRAB", head, juce::Justification::centredLeft, Pal::accent.withAlpha (0.55f));
+            g.setFont (Fonts::led (26.0f, 0.08f));
+            glowText (g, rec ? "GRABBING... " + bars : juce::String ("WAITING FOR THE NEXT BAR"), in.withTrimmedBottom (40.0f), juce::Justification::centred, Pal::accent);
+            g.setFont (Fonts::led (13.0f, 0.1f));
+            glowText (g, rec ? juce::String ("KEEP IT PLAYING") : juce::String (proc.uiPlaying.load() ? "IT STARTS ON THE NEXT BAR LINE" : "PRESS PLAY IN YOUR DAW"),
+                      in.withTrimmedTop (30.0f).withTrimmedBottom (20.0f), juce::Justification::centred, Pal::accent.withAlpha (0.6f));
+            auto bar = juce::Rectangle<float> (in.getX() + in.getWidth() * 0.2f, in.getBottom() - 26.0f, in.getWidth() * 0.6f, 6.0f);
+            g.setColour (Pal::accent.withAlpha (0.18f)); g.fillRoundedRectangle (bar, 3.0f);
+            g.setColour (Pal::accent); g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, proc.grabProgress.load())), 3.0f);
+            return;
+        }
+        glowText (g, "GRAB MODE", head, juce::Justification::centredLeft, Pal::accent.withAlpha (0.55f));
         g.setFont (Fonts::led (26.0f, 0.08f));
-        glowText (g, dragHover ? "DROP IT" : "DROP A VOCAL LOOP HERE", in.withTrimmedBottom (24.0f), juce::Justification::centred, Pal::accent);
+        glowText (g, dragHover ? "DROP IT" : "PLAY YOUR VOCAL, PRESS RECORD", in.withTrimmedBottom (24.0f), juce::Justification::centred, Pal::accent);
         g.setFont (Fonts::led (13.0f, 0.1f));
-        glowText (g, "WAV OR AIFF  -  OR PRESS LOAD", in.withTrimmedTop (60.0f), juce::Justification::centred, Pal::accent.withAlpha (0.6f));
+        glowText (g, "IT RECORDS " + bars + " FROM THE NEXT BAR  -  OR DROP A WAV HERE", in.withTrimmedTop (60.0f), juce::Justification::centred, Pal::accent.withAlpha (0.6f));
         return;
     }
 
-    const auto& pat = s->pattern;
+    const auto& pat = proc.patternOf (*s);
     const float swing = proc.apvts.getRawParameterValue ("swing")->load();
     const float gate = proc.apvts.getRawParameterValue ("gate")->load();
     const int evIdx = proc.uiEvent.load();
@@ -782,13 +804,23 @@ void ChopDisplay::paint (juce::Graphics& g)
 
     // Header: [-] N SLICES [+]   STYLE   BARS   #seed  ...  [UNDO]  HOST BPM / hint
     g.setFont (Fonts::led (12.0f, 0.12f));
-    minusR = { head.getX(), head.getY(), 22.0f, 16.0f };
-    const juce::String count = juce::String ((int) s->slices.size()) + " SLICES";
-    const float cw = textWidth (Fonts::led (12.0f, 0.12f), count);
-    glowText (g, count, head.withX (minusR.getRight() + 6.0f).withWidth (cw + 4.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.85f));
-    plusR = { minusR.getRight() + 12.0f + cw, head.getY(), 22.0f, 16.0f };
-    pill (g, minusR, "-", hover.zone == pillMinus);
-    pill (g, plusR, "+", hover.zone == pillPlus);
+    if (lv)
+    {
+        const float cw = textWidth (Fonts::led (12.0f, 0.12f), "LIVE");
+        glowText (g, "LIVE", head.withWidth (cw + 4.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.85f));
+        minusR = {};
+        plusR = juce::Rectangle<float> (head.getX() + cw, head.getY(), 0.0f, 16.0f);   // no slice keys in LIVE
+    }
+    else
+    {
+        minusR = { head.getX(), head.getY(), 22.0f, 16.0f };
+        const juce::String count = juce::String ((int) s->slices.size()) + " SLICES";
+        const float cw = textWidth (Fonts::led (12.0f, 0.12f), count);
+        glowText (g, count, head.withX (minusR.getRight() + 6.0f).withWidth (cw + 4.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.85f));
+        plusR = { minusR.getRight() + 12.0f + cw, head.getY(), 22.0f, 16.0f };
+        pill (g, minusR, "-", hover.zone == pillMinus);
+        pill (g, plusR, "+", hover.zone == pillPlus);
+    }
     g.setFont (Fonts::led (12.0f, 0.12f));
     const juce::String left = juce::String ("   ") + ac::styleName (pat.style) + "   " + juce::String (pat.bars) + (pat.bars == 1 ? " BAR" : " BARS")
                               + (pat.edited ? "   EDITED" : "   #" + juce::String (pat.seed % 10000).paddedLeft ('0', 4));
@@ -800,7 +832,7 @@ void ChopDisplay::paint (juce::Graphics& g)
     {
         case wave:   right = "CLICK: HEAR IT   DOUBLE-CLICK: ADD A LINE"; break;
         case marker: right = "DRAG: MOVE   DOUBLE-CLICK: REMOVE"; break;
-        case lane:   right = "CLICK: ADD A CHOP (SLICE " + juce::String (brushNow + 1) + ")"; break;
+        case lane:   right = lv ? juce::String ("CLICK: ADD A STEP") : "CLICK: ADD A CHOP (SLICE " + juce::String (brushNow + 1) + ")"; break;
         case chop:   right = "DRAG: MOVE   DOUBLE-CLICK: EDIT   RIGHT-CLICK: REMOVE"; break;
         case pillMinus: right = "FEWER SLICES"; break;
         case pillPlus:  right = "MORE SLICES"; break;
@@ -812,7 +844,7 @@ void ChopDisplay::paint (juce::Graphics& g)
     if (right.isEmpty())
     {
         const int sync = (int) proc.apvts.getRawParameterValue ("sync")->load();
-        right = "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM   " + ac::syncName (sync);
+        right = "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM" + (lv ? juce::String() : juce::String ("   ") + ac::syncName (sync));
     }
     g.setFont (Fonts::led (12.0f, 0.12f));
     glowText (g, right, head, juce::Justification::centredRight, Pal::accent.withAlpha (hover.zone != none ? 0.95f : 0.7f));
@@ -826,6 +858,25 @@ void ChopDisplay::paint (juce::Graphics& g)
     const auto waveArea = in;
     waveR = waveArea; laneR = laneA;
 
+    if (lv)
+    {
+        // LIVE: what's coming in (level history) + what the pattern does to it.
+        levels.push_back (proc.uiPeak.load());
+        while (levels.size() > 240) levels.erase (levels.begin());
+        const float bw = waveArea.getWidth() / 240.0f, mid = waveArea.getCentreY();
+        for (size_t i = 0; i < levels.size(); ++i)
+        {
+            const float h = juce::jmin (1.0f, levels[i] * 1.6f) * waveArea.getHeight() * 0.42f;
+            g.setColour (Pal::accent.withAlpha (0.25f + 0.5f * (float) i / 240.0f));
+            g.fillRect (waveArea.getRight() - (float) (levels.size() - i) * bw, mid - h, juce::jmax (1.0f, bw - 1.0f), juce::jmax (1.0f, 2.0f * h));
+        }
+        g.setFont (Fonts::led (13.0f, 0.1f));
+        glowText (g, proc.uiPlaying.load() ? "YOUR TRACK, CHOPPED LIVE" : "PRESS PLAY: AUTOCHOP CHOPS WHATEVER IS PLAYING",
+                  waveArea.withHeight (18.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.75f));
+        glowText (g, "GRAB SLICES IT BY SYLLABLE INSTEAD", waveArea.withTrimmedTop (waveArea.getHeight() - 18.0f),
+                  juce::Justification::centredLeft, Pal::accent.withAlpha (0.45f));
+    }
+    else {
     // Waveform, coloured by slice: used slices lit, unused dim, the one playing glows.
     const int W = juce::jmax (1, (int) waveArea.getWidth());
     if (peaksFor != s->source.get() || peaksWidth != W || peaksFrom != juce::jmax (0, s->slices.front().start - s->source->buf.getNumSamples() / 50)) buildPeaks (*s, W);
@@ -897,7 +948,9 @@ void ChopDisplay::paint (juce::Graphics& g)
         }
     }
 
-    // Pattern laneA.
+    }   // GRAB waveform
+
+    // Pattern lane.
     const float totalBeats = (float) pat.bars * 4.0f;
     const int steps = pat.bars * 16;
     laneSteps = steps;
@@ -937,7 +990,7 @@ void ChopDisplay::paint (juce::Graphics& g)
         }
         if (r.getWidth() >= 14.0f)
         {
-            juce::String t = juce::String (e.slice + 1);
+            juce::String t = lv ? juce::String (e.rep > 0 ? "x" : "") : juce::String (e.slice + 1);
             if (e.reverse) t = "R" + t;
             if (e.semis != 0)
             {
@@ -963,7 +1016,7 @@ void DragOutTile::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
     drawScreen (g, r);
-    const bool ready = proc.getSnapshot()->hasAudio();
+    const bool ready = proc.getSnapshot()->hasAudio() && proc.mode() == AutoChopAudioProcessor::grab;
     const auto c = ready ? Pal::accent : Pal::accent.withAlpha (0.35f);
     if (dragging) { g.setColour (Pal::accent.withAlpha (0.18f)); g.fillRoundedRectangle (r.reduced (2.0f), 4.0f); }
     // arrow out of a box
@@ -1146,7 +1199,7 @@ ChopPanel::ChopPanel (AutoChopAudioProcessor& p, ChopDisplay& d) : proc (p), dis
     {
         const int i = eventIndex();
         if (i < 0) return;
-        proc.removeChops (proc.getSnapshot()->pattern.events[(size_t) i].tick / ac::ticksPerStep);
+        proc.removeChops (proc.patternOf (*proc.getSnapshot()).events[(size_t) i].tick / ac::ticksPerStep);
         display.selectedTick = -1;
         if (onClose) onClose();
     };
@@ -1167,7 +1220,8 @@ int ChopPanel::eventIndex() const
 {
     const auto s = proc.getSnapshot();
     if (s == nullptr || display.selectedTick < 0) return -1;
-    for (size_t k = 0; k < s->pattern.events.size(); ++k) if (s->pattern.events[k].tick == display.selectedTick) return (int) k;
+    const auto& pat = proc.patternOf (*s);
+    for (size_t k = 0; k < pat.events.size(); ++k) if (pat.events[k].tick == display.selectedTick) return (int) k;
     return -1;
 }
 
@@ -1187,7 +1241,8 @@ void ChopPanel::refresh()
     const int i = eventIndex();
     if (i < 0) { if (isVisible() && onClose) onClose(); return; }
     const auto s = proc.getSnapshot();
-    const auto& e = s->pattern.events[(size_t) i];
+    const auto& e = proc.patternOf (*s).events[(size_t) i];
+    knobs[0]->slider.setVisible (proc.mode() == AutoChopAudioProcessor::grab);   // LIVE has no slices
     const juce::ScopedValueSetter<bool> rs (refreshing, true);
     knobs[0]->slider.setRange (1.0, juce::jmax (2.0, (double) s->slices.size()), 1.0);
     knobs[0]->slider.setValue (e.slice + 1, juce::dontSendNotification);
@@ -1234,6 +1289,7 @@ void ChopPanel::paint (juce::Graphics& g)
     g.drawText (sub, r.withTrimmedLeft (17.0f + textWidth (Fonts::silkBold (16.0f, 0.22f), title) + 14.0f).withTrimmedRight (104.0f), juce::Justification::centredLeft);
     for (auto* k : knobs)
     {
+        if (! k->slider.isVisible()) continue;
         const auto sb = k->slider.getBounds();
         auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 48.0f, (float) sb.getBottom() + 12.0f, 96.0f, 16.0f);
         g.setFont (Fonts::silkSemi (13.0f, 0.16f));
@@ -1256,6 +1312,7 @@ static constexpr int W = 1000, H = 620, padX = 44;
 
 AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
+      modeKeys (P (p, "mode"), { "LIVE", "GRAB" }),
       barKeys (P (p, "bars"), { "1", "2", "4" }),
       syncKeys (P (p, "sync"), { "STRETCH", "VARI", "OFF" }),
       display (p), styleScreen (p), browser (p), chopPanel (p, display), dragTile (p), proPanel (p)
@@ -1265,7 +1322,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
 
     barKeys.gap = 6; syncKeys.gap = 6;
     for (auto* c : std::initializer_list<juce::Component*> { &prevStyle, &styleScreen, &nextStyle, &barKeys, &syncKeys, &loadButton, &chopButton, &saveButton,
-                                                             &bpmDown, &bpmUp, &display, &dragTile, &licenceButton, &moveShapeButton })
+                                                             &modeKeys, &grabButton, &display, &dragTile, &licenceButton, &moveShapeButton })
         addAndMakeVisible (c);
     addChildComponent (chopPanel);
     addChildComponent (browser);
@@ -1296,22 +1353,22 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     chopButton.setTooltip ("New random chop pattern in this style");
     chopButton.onClick = [this]
     {
-        if (! proc.getSnapshot()->hasAudio()) { flash ("LOAD A VOCAL FIRST", true); return; }
+        if (proc.mode() == ACP::grab && ! proc.getSnapshot()->hasAudio()) { flash ("GRAB OR DROP A VOCAL FIRST", true); return; }
         proc.chop();
     };
     loadButton.setTooltip ("Load a vocal loop (WAV or AIFF). You can also drop one on the screen.");
     loadButton.onClick = [this] { browse(); };
     saveButton.onClick = [this] { saveWav(); };
-    bpmDown.setTooltip ("Loop tempo -1 BPM (right-click the screen for x2 / half / reset)");
-    bpmUp.setTooltip ("Loop tempo +1 BPM (right-click the screen for x2 / half / reset)");
-    auto nudge = [this] (double d)
+    saveButton.setTooltip ("Saves the chopped loop as a WAV in Music/99Hertz/AutoChop and shows it");
+    modeKeys.gap = 6;
+    modeKeys.onPick = [this] (int) { display.selectedTick = -1; closeChop(); };
+    grabButton.setTooltip ("GRAB: records your track from the next bar line, for the number of BARS below, then chops it. Press again to cancel.");
+    grabButton.onClick = [this]
     {
-        auto s = proc.getSnapshot();
-        if (! s->hasAudio()) return;
-        proc.setLoopBpm (std::round (s->loopBpm) + d);
+        if (! proc.unlocked.load()) { openPro ("START YOUR FREE TRIAL TO GRAB AND CHOP"); return; }
+        closeChop();
+        if (proc.armGrab()) flash ("GRAB: WAITING FOR THE NEXT BAR");
     };
-    bpmDown.onClick = [nudge] { nudge (-1.0); };
-    bpmUp.onClick = [nudge] { nudge (1.0); };
 
     dragTile.onLocked = [this] { openPro ("START YOUR FREE TRIAL TO DRAG OUT AUDIO"); };
     dragTile.onMessage = [this] (const juce::String& m) { flash (m, true); };
@@ -1363,10 +1420,10 @@ AutoChopAudioProcessorEditor::Knob* AutoChopAudioProcessorEditor::knob (const ju
 
 void AutoChopAudioProcessorEditor::resized()
 {
-    ledArea = { 300, 30, 400, 66 };
-    bpmDown.setBounds (712, 36, 40, 54);
-    bpmUp.setBounds (756, 36, 40, 54);
-    loadButton.setBounds (W - padX - 130, 36, 130, 54);
+    ledArea = { 300, 30, 330, 66 };
+    modeKeys.setBounds (644, 36, 140, 54);
+    grabButton.setBounds (798, 36, 76, 54);
+    loadButton.setBounds (882, 36, W - padX - 882, 54);
 
     display.setBounds (padX, 122, W - 2 * padX, 214);
     browser.setBounds (padX, 122, W - 2 * padX, 304);
@@ -1553,24 +1610,17 @@ void AutoChopAudioProcessorEditor::browse()
 
 void AutoChopAudioProcessorEditor::saveWav()
 {
+    // Works in every host (some won't take a drag from an effect's window): saves to Music/99Hertz/AutoChop
+    // and shows the file in Finder / Explorer.
     if (! proc.unlocked.load()) { openPro ("START YOUR FREE TRIAL TO SAVE AUDIO"); return; }
-    if (! proc.getSnapshot()->hasAudio()) { flash ("LOAD A VOCAL FIRST", true); return; }
-    const auto start = juce::File::getSpecialLocation (juce::File::userDesktopDirectory).getChildFile (proc.suggestedFileName());
-    chooser = std::make_unique<juce::FileChooser> ("Save the chopped vocal", start, "*.wav");
-    juce::Component::SafePointer<AutoChopAudioProcessorEditor> safe (this);
-    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
-                              | juce::FileBrowserComponent::warnAboutOverwriting,
-                          [safe] (const juce::FileChooser& fc)
-                          {
-                              if (safe == nullptr) return;
-                              auto f = fc.getResult();
-                              if (f == juce::File()) return;
-                              f = f.withFileExtension ("wav");
-                              juce::String err;
-                              const auto out = safe->proc.renderToFile (f, err);
-                              if (out.existsAsFile()) safe->flash ("SAVED " + out.getFileNameWithoutExtension().toUpperCase());
-                              else safe->flash (err, true);
-                          });
+    if (! proc.getSnapshot()->hasAudio()) { flash ("GRAB OR DROP A VOCAL FIRST", true); return; }
+    const auto dir = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("99Hertz").getChildFile ("AutoChop");
+    auto f = dir.getChildFile (proc.suggestedFileName());
+    if (f.existsAsFile()) f = f.getNonexistentSibling();
+    juce::String err;
+    const auto out = proc.renderToFile (f, err);
+    if (out.existsAsFile()) { flash ("SAVED TO MUSIC/99HERTZ/AUTOCHOP"); out.revealToUser(); }
+    else flash (err, true);
 }
 
 bool AutoChopAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
@@ -1597,6 +1647,8 @@ void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
     if (! s->hasAudio()) return;
     juce::PopupMenu m;
     m.addSectionHeader ("LOOP TEMPO");
+    m.addItem (4, "+1 BPM (" + juce::String (std::round (s->loopBpm) + 1.0, 0) + ")");
+    m.addItem (5, "-1 BPM (" + juce::String (std::round (s->loopBpm) - 1.0, 0) + ")");
     m.addItem (1, "Double (" + juce::String (s->loopBpm * 2.0, 1) + " BPM)");
     m.addItem (2, "Half (" + juce::String (s->loopBpm * 0.5, 1) + " BPM)");
     m.addItem (3, "Back to detected (" + juce::String (s->detectedBpm, 1) + " BPM)");
@@ -1604,6 +1656,7 @@ void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, s] (int r)
     {
         if (safe == nullptr || r == 0) return;
+        if (r == 4 || r == 5) { safe->proc.setLoopBpm (std::round (s->loopBpm) + (r == 4 ? 1.0 : -1.0)); return; }
         safe->proc.setLoopBpm (r == 1 ? s->loopBpm * 2.0 : (r == 2 ? s->loopBpm * 0.5 : 0.0));
     });
 }
@@ -1650,8 +1703,30 @@ void AutoChopAudioProcessorEditor::timerCallback()
 
     const auto s = proc.getSnapshot();
     const bool has = s->hasAudio();
-    bpmDown.setEnabled (has); bpmUp.setEnabled (has);
-    if (has)
+    const bool lv = proc.mode() == ACP::live;
+    const int gs = proc.grabState.load();
+    const bool grabbing = gs == ACP::grabArmed || gs == ACP::grabRecording;
+    const bool blink = grabbing && (juce::Time::getMillisecondCounter() / 300) % 2 == 0;
+    if (grabButton.getToggleState() != blink) grabButton.setToggleState (blink, juce::dontSendNotification);
+    grabButton.getProperties().set ("lit", grabbing);
+    dragTile.setVisible (! lv); saveButton.setVisible (! lv); syncKeys.setVisible (! lv);
+    if (const auto m = proc.takeMessage(); m.isNotEmpty()) flash (m, m.contains ("CANCEL") || m.startsWith ("NOTHING"));
+    if (lv)
+    {
+        ledLabel = "LIVE";
+        ledText = proc.uiPlaying.load() ? "CHOPPING YOUR TRACK" : "PRESS PLAY";
+        ledRightLabel = "HOST BPM";
+        ledRightText = fmtBpm (proc.uiBpm.load());
+    }
+    else if (grabbing)
+    {
+        ledLabel = "GRAB";
+        ledText = gs == ACP::grabRecording ? "GRABBING... " + juce::String (proc.grabBarsUi.load()) + (proc.grabBarsUi.load() == 1 ? " BAR" : " BARS")
+                                           : juce::String ("WAITING FOR THE BAR");
+        ledRightLabel = "HOST BPM";
+        ledRightText = fmtBpm (proc.uiBpm.load());
+    }
+    else if (has)
     {
         ledLabel = "LOOP  " + juce::String (s->loopBeats) + " BEATS";
         ledText = juce::File::createFileWithoutCheckingPath ("/" + s->name).getFileNameWithoutExtension().toUpperCase();
@@ -1660,12 +1735,12 @@ void AutoChopAudioProcessorEditor::timerCallback()
     }
     else
     {
-        ledLabel = "AUTOCHOP";
-        ledText = "DROP A VOCAL LOOP";
+        ledLabel = "GRAB";
+        ledText = "PRESS RECORD";
         ledRightLabel = "HOST BPM";
         ledRightText = fmtBpm (proc.uiBpm.load());
     }
-    if (! proc.unlocked.load()) { ledLabel = "LOCKED: NO SOUND"; if (proc.licenceInfo.kind == hz::LicenceInfo::needsActivation) ledText = "ACTIVATE THIS COMPUTER"; else if (! has) ledText = "START YOUR FREE TRIAL"; }
+    if (! proc.unlocked.load()) { ledLabel = "LOCKED: PLAYS THROUGH"; if (proc.licenceInfo.kind == hz::LicenceInfo::needsActivation) ledText = "ACTIVATE THIS COMPUTER"; else if (! has) ledText = "START YOUR FREE TRIAL"; }
     if (flashTicks > 0) { --flashTicks; ledText = flashText; }
 
     display.repaint();
@@ -1725,8 +1800,15 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
     const bool on = proc.unlocked.load();
     title ({ padX, 375, 80, 20 }, "STYLE", on);
     if (! chopPanel.isVisible()) title (secSound, "SOUND", on);
-    title (secSync, "TEMPO SYNC", on);
+    if (proc.mode() != ACP::live) title (secSync, "TEMPO SYNC", on);
     title (secExport, "EXPORT", on);
+    if (proc.mode() == ACP::live)
+    {
+        g.setFont (Fonts::silkMed (13.0f, 0.08f));
+        g.setColour (Pal::silkMid);
+        g.drawFittedText ("LIVE CHOPS YOUR TRACK AS IT PLAYS. BOUNCE THE TRACK TO KEEP THE CHOPS (OR USE GRAB TO EXPORT A LOOP).",
+                          secExport.getX(), secExport.getY() + 24, secExport.getWidth(), 50, juce::Justification::topLeft, 3);
+    }
 
     // ── Dial labels + values ──
     for (auto* k : knobs)
