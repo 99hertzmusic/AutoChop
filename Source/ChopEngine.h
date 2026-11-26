@@ -41,6 +41,8 @@ struct EngineParams
     float mix = 100.0f;     // % chops vs the original loop
     int sync = syncStretch;
     int transpose = 0;      // from held MIDI notes
+    float move = 0.0f;      // % stutter movement (pan + volume on repeats), 0 = none
+    int moveShape = moveAuto;
 };
 
 class ChopEngine
@@ -48,6 +50,8 @@ class ChopEngine
 public:
     void prepare (double sampleRate);
     void reset();
+    // Plays one slice now, whole (click a slice on the screen to hear it). Audio thread.
+    void audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm);
     // Adds into nothing: writes n samples to L / R.
     void process (const Snapshot* snap, const EngineParams& p, float* L, float* R, int n,
                   double ppq, double bpm, bool playing);
@@ -68,9 +72,15 @@ private:
         juce::int64 gateLeft = 0;
         int fadeIn = 0, fadeInLen = 1;
         float level = 1.0f, rel = 1.0f, relStep = 0.0f;
+        float gL = 1.0f, gR = 1.0f;                 // pan (exactly 1, 1 when centred)
+        bool gater = false;                         // 1/32 volume chop (MOVE shape GATER)
+        float gaterLow = 1.0f, gaterEnv = 1.0f;
+        double gaterPeriod = 1.0, gaterPos = 0.0;
         juce::int64 age = 0;
     };
-    void startVoice (const Snapshot& s, const EngineParams& p, int eventIndex, double bpm);
+    // sub / nsub: which hit of a per-chop REPEAT this is (0 / 1 when the chop has no repeat).
+    void startVoice (const Snapshot& s, const EngineParams& p, int eventIndex, int sub, int nsub, double bpm);
+    void startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm);
     void renderSpan (const Snapshot* s, const EngineParams& p, float* L, float* R, int from, int to, double bpm);
     static float read (const juce::AudioBuffer<float>& b, int ch, double pos);
 
@@ -85,7 +95,7 @@ private:
     juce::int64 sinceAnchor = 0;
 
     // Smoothed controls
-    float sMix = 1.0f, sSpace = 0.0f, sCut = 0.0f, smooth = 0.001f;
+    float sMix = 1.0f, sSpace = 0.0f, sCut = 0.0f, smooth = 0.001f, gaterSmooth = 0.01f;
     // Tone: TPT state-variable low-pass then high-pass
     struct Svf { float ic1 = 0, ic2 = 0; };
     Svf lp[2], hp[2];

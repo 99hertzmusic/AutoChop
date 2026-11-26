@@ -1,29 +1,131 @@
 #pragma once
-// AutoChop: styles, bar lengths, sync modes and THE licence gate.
+// AutoChop: styles, bar lengths, sync modes, stutter movement and THE licence gate.
 // Everything about what is locked lives in this file: the processor (audio), the editor (panel)
 // and the tests all read it.
 //
 // The order of the lists below is the parameter order saved in sessions and automation.
 // Never reorder or insert: only append (and then bump the parameter version).
+#include <cstring>
 
 namespace ac
 {
-enum Style { deepHouse = 0, stutterHouse, ukGarage, futurePop, ambient, numStyles };
+// v1.0 had the first five. v1.1 appended the rest (the first five make exactly the same patterns as before).
+enum Style
+{
+    deepHouse = 0, stutterHouse, ukGarage, futurePop, ambient,
+    stutterDark, flutterGate, speedGarage, bassline, futureGarage, jerseyClub, afroHouse, techHouse, drumAndBass, tranceGate, trap,
+    numStyles
+};
 
-inline const char* styleName (int s)
+struct StyleInfo
 {
-    static const char* n[] = { "DEEP HOUSE", "STUTTER HOUSE", "UK GARAGE", "FUTURE POP", "AMBIENT" };
-    return n[s >= 0 && s < numStyles ? s : 0];
-}
-// One line under each style key.
-inline const char* styleNote (int s)
+    const char* name;      // screen text
+    const char* note;      // one line under the name
+    const char* category;  // browser column
+    float swing, space;    // what picking the style sets SWING (MPC %) and SPACE (%) to
+    float move;            // ... and MOVE (%)
+    float bpm;             // tempo the demos render at (the plugin always follows the host)
+};
+
+inline const StyleInfo& styleInfo (int s)
 {
-    static const char* n[] = { "SPARSE + SWUNG", "ROLLS + REPEATS", "2-STEP + OCTAVES", "MELODIC CHOPS", "SLOW + REVERSED" };
-    return n[s >= 0 && s < numStyles ? s : 0];
+    static const StyleInfo v[] = {
+        { "DEEP HOUSE",     "SPARSE + SWUNG",          "HOUSE",   56.0f, 28.0f, 30.0f, 124.0f },
+        { "STUTTER HOUSE",  "ROLLS + REPEATS",         "HOUSE",   52.0f, 22.0f, 70.0f, 132.0f },
+        { "UK GARAGE",      "2-STEP + OCTAVES",        "GARAGE",  64.0f, 18.0f, 35.0f, 132.0f },
+        { "FUTURE POP",     "MELODIC CHOPS",           "MELODIC", 50.0f, 24.0f, 30.0f, 125.0f },
+        { "AMBIENT",        "SLOW + REVERSED",         "MELODIC", 50.0f, 60.0f, 20.0f, 100.0f },
+        { "STUTTER DARK",   "OCTAVE-DOWN REPEATS",     "HOUSE",   52.0f, 25.0f, 60.0f, 132.0f },
+        { "FLUTTER GATE",   "GATED + PING-PONG",       "HOUSE",   50.0f, 35.0f, 70.0f, 130.0f },
+        { "SPEED GARAGE",   "PITCHED-DOWN STABS",      "GARAGE",  55.0f, 18.0f, 40.0f, 134.0f },
+        { "BASSLINE",       "HIGH + BOUNCY",           "GARAGE",  58.0f, 15.0f, 45.0f, 138.0f },
+        { "FUTURE GARAGE",  "DARK + SHUFFLED",         "GARAGE",  64.0f, 55.0f, 50.0f, 132.0f },
+        { "JERSEY CLUB",    "TRIPLET BOUNCE",          "CLUB",    50.0f, 12.0f, 50.0f, 140.0f },
+        { "AFRO HOUSE",     "LAID-BACK CALLS",         "HOUSE",   58.0f, 30.0f, 35.0f, 122.0f },
+        { "TECH HOUSE",     "ONE-WORD GROOVE",         "HOUSE",   54.0f, 15.0f, 30.0f, 126.0f },
+        { "DRUM & BASS",    "SNARE CHOPS + ROLLS",     "CLUB",    52.0f, 25.0f, 60.0f, 174.0f },
+        { "TRANCE GATE",    "16-STEP VOCAL GATE",      "MELODIC", 50.0f, 30.0f, 50.0f, 138.0f },
+        { "TRAP",           "HALF-TIME + HAT ROLLS",   "CLUB",    50.0f, 20.0f, 50.0f, 140.0f },
+    };
+    static_assert (sizeof (v) / sizeof (v[0]) == numStyles, "one row per style");
+    return v[s >= 0 && s < numStyles ? s : 0];
 }
-// What pressing a style key sets the SWING (MPC %) and SPACE (%) dials to.
-inline float styleSwing (int s) { static const float v[] = { 56.0f, 52.0f, 64.0f, 50.0f, 50.0f }; return v[s >= 0 && s < numStyles ? s : 0]; }
-inline float styleSpace (int s) { static const float v[] = { 28.0f, 22.0f, 18.0f, 24.0f, 60.0f }; return v[s >= 0 && s < numStyles ? s : 0]; }
+inline const char* styleName (int s)  { return styleInfo (s).name; }
+inline const char* styleNote (int s)  { return styleInfo (s).note; }
+inline float styleSwing (int s)       { return styleInfo (s).swing; }
+inline float styleSpace (int s)       { return styleInfo (s).space; }
+inline float styleMove (int s)        { return styleInfo (s).move; }
+
+// Style browser columns, in display order.
+inline constexpr int numCategories = 4;
+inline const char* categoryName (int c) { static const char* n[] = { "HOUSE", "GARAGE", "CLUB", "MELODIC" }; return n[c >= 0 && c < numCategories ? c : 0]; }
+inline int categoryOf (int s)
+{
+    for (int i = 0; i < numCategories; ++i) if (std::strcmp (styleInfo (s).category, categoryName (i)) == 0) return i;
+    return 0;
+}
+// Browse order (the < > keys step through this): by category, then as listed above.
+inline int styleAtBrowseIndex (int i)
+{
+    int k = 0;
+    for (int c = 0; c < numCategories; ++c)
+        for (int s = 0; s < numStyles; ++s)
+            if (categoryOf (s) == c && k++ == i) return s;
+    return 0;
+}
+inline int browseIndexOf (int style)
+{
+    for (int i = 0; i < numStyles; ++i) if (styleAtBrowseIndex (i) == style) return i;
+    return 0;
+}
+
+// ── Stutter movement (MOVE dial + MOVE shape) ─────────────────────────────────
+// A "repeat" is the same chop played again straight after itself (a stutter or a roll).
+// The first hit of a run plays centred at full level; the movement shapes the repeats.
+enum MoveShape { moveAuto = 0, moveFadeOut, moveFadeIn, movePingPong, moveGater, numMoveShapes };
+inline const char* moveShapeName (int m)
+{
+    static const char* n[] = { "AUTO", "FADE OUT", "FADE IN", "PING-PONG", "GATER" };
+    return n[m >= 0 && m < numMoveShapes ? m : 0];
+}
+inline const char* moveShapeNote (int m)
+{
+    static const char* n[] = { "What suits the style", "Each repeat quieter, panned left and right",
+                               "Rolls swell up into the next hit", "Repeats bounce hard left and right",
+                               "Fast 1/32 volume chop on every hit" };
+    return n[m >= 0 && m < numMoveShapes ? m : 0];
+}
+// Per style, at MOVE 100 %: how wide repeats pan (0..1), dB lost per repeat, dB a roll starts below its
+// last hit, and whether AUTO adds the 1/32 gater. MOVE scales all of it (0 % = no movement at all).
+struct MoveProfile { float panWidth, decayDb, riseDb; bool gater; };
+inline MoveProfile moveProfile (int s)
+{
+    static const MoveProfile v[] = {
+        { 0.50f, 3.0f, 12.0f, false },   // deep house
+        { 0.75f, 2.5f, 12.0f, false },   // stutter house
+        { 0.40f, 2.5f, 12.0f, false },   // uk garage
+        { 0.50f, 3.0f, 12.0f, false },   // future pop
+        { 0.60f, 4.0f, 12.0f, false },   // ambient
+        { 0.50f, 3.5f, 15.0f, false },   // stutter dark
+        { 1.00f, 2.0f, 12.0f, true  },   // flutter gate
+        { 0.20f, 4.5f, 12.0f, false },   // speed garage
+        { 0.45f, 2.0f, 12.0f, false },   // bassline
+        { 0.70f, 4.0f, 15.0f, false },   // future garage
+        { 0.70f, 2.5f, 12.0f, false },   // jersey club
+        { 0.40f, 2.0f, 10.0f, false },   // afro house
+        { 0.25f, 2.0f, 10.0f, false },   // tech house
+        { 0.60f, 2.5f, 15.0f, false },   // drum & bass
+        { 0.50f, 0.0f, 10.0f, false },   // trance gate (the gate is the pattern itself)
+        { 0.60f, 3.5f, 15.0f, false },   // trap
+    };
+    static_assert (sizeof (v) / sizeof (v[0]) == numStyles, "one row per style");
+    return v[s >= 0 && s < numStyles ? s : 0];
+}
+
+// Per-chop REPEAT (chop controls): re-trigger the chop at this rate for its whole length.
+enum Roll { rollOff = 0, roll16, roll32, roll16T, numRolls };
+inline const char* rollName (int r) { static const char* n[] = { "OFF", "1/16", "1/32", "1/16T" }; return n[r >= 0 && r < numRolls ? r : 0]; }
+inline int rollTicks (int r) { static const int t[] = { 0, 12, 6, 8 }; return t[r >= 0 && r < numRolls ? r : 0]; }   // 48 ticks per beat
 
 inline constexpr int numBarChoices = 3;
 inline constexpr int barChoices[numBarChoices] = { 1, 2, 4 };
@@ -43,8 +145,8 @@ inline constexpr double minSliceSeconds  = 0.06;   // no slice is ever shorter t
 inline constexpr int    maxSlices        = 48;
 
 // ── THE LICENCE GATE ───────────────────────────────────────────────────────────
-// AutoChop has no free tier: a valid 7-day trial or a bought key unlocks everything.
-// Without one the plugin outputs silence and shows the licence panel.
+// AutoChop has no free tier: a valid 7-day trial or a bought key unlocks everything (all 16 styles,
+// MOVE, slice + chop editing). Without one the plugin outputs silence and shows the licence panel.
 namespace gate
 {
     inline constexpr bool freeTier = false;

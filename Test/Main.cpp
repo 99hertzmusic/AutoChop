@@ -24,16 +24,20 @@ static void check (bool ok, const juce::String& what)
     if (! ok) ++failures;
 }
 
-// Local test vocals (skipped if missing). Folder: ~/99hertz/ads/how-to-make/out/stems
-static const char* vocalStems[] = { "90s-piano-house-15", "gta6-03-prospa-rum-coke", "gta6-04-miami-1980s" };
+// Test vocals: our own, made with VocalMaker (Kokoro TTS, Apache-2.0, sung by WORLD). Never sample-pack vocals.
+static const char* vocalFiles[] = { "take-me-higher_128bpm.wav", "feel-the-music_128bpm.wav", "move-your-body_128bpm.wav" };
+static const char* vocalNames[] = { "take-me-higher", "feel-the-music", "move-your-body" };
 static juce::String vocalPath (int v)
 {
-    // $HOME, not the user home dir: the licence tests run with CFFIXED_USER_HOME pointing at a scratch folder.
-    const char* home = std::getenv ("HOME");
-    return (home != nullptr ? juce::File (juce::String (home)) : juce::File::getSpecialLocation (juce::File::userHomeDirectory))
-        .getChildFile ("99hertz/ads/how-to-make/out/stems").getChildFile (vocalStems[v]).getChildFile ("vocal.wav").getFullPathName();
+    return juce::File (juce::String (__FILE__)).getParentDirectory().getChildFile ("vocals").getChildFile (vocalFiles[v]).getFullPathName();
 }
-static const char* vocalNames[] = { "90s-piano-house", "prospa-rum-coke", "miami-1980s" };
+// v1.0 regression only (legacy mode, never rendered for anyone): the stems the 1.0 demos were made from.
+static juce::String legacyPath (int v)
+{
+    static const char* stems[] = { "90s-piano-house-15", "gta6-03-prospa-rum-coke", "gta6-04-miami-1980s" };
+    const char* home = std::getenv ("HOME");
+    return juce::File (juce::String (home != nullptr ? home : "")).getChildFile ("99hertz/ads/how-to-make/out/stems").getChildFile (stems[v]).getChildFile ("vocal.wav").getFullPathName();
+}
 
 struct PH : juce::AudioPlayHead
 {
@@ -67,15 +71,17 @@ static std::unique_ptr<ACP> makeProc (int lic = hz::LicenceInfo::pro, double sr 
     return p;
 }
 
-static bool loadVocal (ACP& p, int v, uint32_t seed = 1234)
+static bool loadPath (ACP& p, const juce::String& path, uint32_t seed, bool realName = true)
 {
     juce::AudioFormatManager fm; fm.registerBasicFormats();
-    std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (vocalPath (v))));
+    std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (path)));
     if (! r) return false;
     juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
     r->read (&b, 0, b.getNumSamples(), 0, true, true);
-    return p.loadAudio (b, r->sampleRate, "vocal.wav", vocalPath (v), seed);
+    // Real file name, so the tempo in it is used (as when you drop the file in). v1.0's tests always said "vocal.wav".
+    return p.loadAudio (b, r->sampleRate, realName ? juce::File (path).getFileName() : juce::String ("vocal.wav"), path, seed);
 }
+static bool loadVocal (ACP& p, int v, uint32_t seed = 1234) { return loadPath (p, vocalPath (v), seed); }
 
 // Realtime run from ppq 0: the host moves the playhead each block.
 static juce::AudioBuffer<float> runRealtime (ACP& p, double bpm, juce::int64 total, int bs, juce::MidiBuffer* midiIn = nullptr, int* midiOutEvents = nullptr)
@@ -130,7 +136,8 @@ static void sliceTests()
     for (int v = 0; v < 3; ++v)
     {
         auto p = makeProc();
-        if (! loadVocal (*p, v)) { check (false, juce::String ("load ") + vocalNames[v]); continue; }
+        if (! loadPath (*p, vocalPath (v), 1234, false))   // no tempo in the name: the detector has to find it
+             { check (false, juce::String ("load ") + vocalNames[v]); continue; }
         auto s = p->getSnapshot();
         const auto& sl = s->slices;
         const int minLen = (int) std::ceil (ac::minSliceSeconds * s->source->rate);
@@ -340,13 +347,17 @@ static void renderTests()
     struct Case { int style; int sync; double bpm; int bs; float space; };
     const Case cases[] = { { ac::deepHouse, ac::syncStretch, 124.0, 512, 30 }, { ac::stutterHouse, ac::syncVari, 128.0, 333, 20 },
                            { ac::ukGarage, ac::syncStretch, 130.0, 64, 0 }, { ac::futurePop, ac::syncOff, 126.0, 1024, 25 },
-                           { ac::ambient, ac::syncStretch, 125.0, 441, 60 } };
+                           { ac::ambient, ac::syncStretch, 125.0, 441, 60 }, { ac::jerseyClub, ac::syncStretch, 140.0, 300, 15 },
+                           { ac::tranceGate, ac::syncVari, 138.0, 128, 30 }, { ac::flutterGate, ac::syncOff, 130.0, 512, 35 },
+                           { ac::drumAndBass, ac::syncStretch, 174.0, 256, 20 } };
     for (auto& k : cases)
     {
         auto p = makeProc (hz::LicenceInfo::pro, SR, k.bs);
         setParam (*p, "style", (float) k.style); setParam (*p, "bars", 2); setParam (*p, "sync", (float) k.sync);
         setParam (*p, "space", k.space); setParam (*p, "tone", -20); setParam (*p, "swing", 58); setParam (*p, "mix", 85);
+        setParam (*p, "move", ac::styleMove (k.style));
         loadVocal (*p, k.style % 3, 321);
+        if (k.style == ac::jerseyClub) p->editChop (1, [] (ac::Event& e) { e.roll = ac::roll32; e.pan = 50; });   // hand edits render too
         p->ensureStretched (k.bpm);
         juce::AudioBuffer<float> r;
         const bool ok = p->render (r, SR, k.bpm);
@@ -431,40 +442,404 @@ static void gateTests()
     }
 }
 
-// ── 7. Demos ─────────────────────────────────────────────────────────────────
-static void demos (const juce::File& dir)
+// ── 8. v1.1: stutter movement ────────────────────────────────────────────────
+static juce::AudioBuffer<float> sineSource (double srcRate)
 {
-    std::printf ("\n== Demo WAVs (every style x every vocal, 4 bars) ==\n");
-    const double bpms[] = { 124.0, 126.0, 128.0, 125.0, 130.0 };
-    int written = 0;
-    for (int v = 0; v < 3; ++v)
+    juce::AudioBuffer<float> sine (1, (int) (srcRate * 8.0));
+    for (int i = 0; i < sine.getNumSamples(); ++i)
+    {
+        const double t = i / srcRate;
+        const double am = 0.35 + 0.65 * (0.5 + 0.5 * std::sin (juce::MathConstants<double>::twoPi * 2.0 * t));
+        sine.setSample (0, i, (float) (0.8 * am * std::sin (juce::MathConstants<double>::twoPi * 220.0 * t)));
+    }
+    return sine;
+}
+
+// A hand-made pattern: one chop then 3 repeats of it on the next 16ths, then a 1/32 REPEAT chop.
+static void setTestPattern (ACP& p)
+{
+    auto s = p.getSnapshot();
+    p.editChop (0, [] (ac::Event&) {});   // no-op (returns false), just exercising the call
+    for (int step = 0; step < s->pattern.bars * 16; ++step) p.removeChops (step);
+    for (int step : { 0, 1, 2, 3 }) p.addChop (step, 0);
+    p.addChop (8, 1);
+    auto now = p.getSnapshot();
+    for (size_t k = 0; k < now->pattern.events.size(); ++k)
+        if (now->pattern.events[k].tick == 8 * ac::ticksPerStep)
+            p.editChop ((int) k, [] (ac::Event& e) { e.roll = ac::roll32; e.len = 24; });
+}
+
+static void moveTests()
+{
+    std::printf ("\n== v1.1 Stutter movement (MOVE) ==\n");
+    const double bpm = 124.0;
+    auto runWith = [&] (float move, int shape)
+    {
+        auto p = makeProc();
+        setParam (*p, "space", 0); setParam (*p, "sync", ac::syncOff); setParam (*p, "gate", 100);
+        setParam (*p, "move", move); setParam (*p, "moveShape", (float) shape);
+        loadVocal (*p, 0, 7);
+        setTestPattern (*p);
+        auto out = runRealtime (*p, bpm, (juce::int64) (4.0 * 60.0 / bpm * SR), 512);
+        return std::make_pair (std::move (p), out);
+    };
+    auto stepRms = [&] (const juce::AudioBuffer<float>& b, int ch, int step)
+    {
+        const int a = (int) (step * 0.25 * 60.0 / bpm * SR) + 200, n = (int) (0.25 * 60.0 / bpm * SR) - 400;
+        return b.getRMSLevel (ch, a, n);
+    };
+    {
+        auto [p, off] = runWith (0.0f, ac::moveAuto);
+        auto s = p->getSnapshot();
+        bool reps = s->pattern.events.size() >= 5 && s->pattern.events[3].rep == 3 && s->pattern.events[3].run == 4;
+        check (reps, "repeats detected: 4 hits of the same chop on 16ths = run of 4");
+        float lr = 0.0f;
+        for (int st = 0; st < 4; ++st) lr = juce::jmax (lr, std::abs (stepRms (off, 0, st) - stepRms (off, 1, st)) / juce::jmax (1e-6f, stepRms (off, 0, st)));
+        check (lr < 0.05f, "MOVE 0: repeats stay centred (L/R differ " + juce::String (lr * 100.0f, 1) + " %)");
+    }
+    {
+        auto [p, out] = runWith (100.0f, ac::moveFadeOut);
+        const float l1 = stepRms (out, 0, 1), r1 = stepRms (out, 1, 1), l2 = stepRms (out, 0, 2), r2 = stepRms (out, 1, 2);
+        check (l1 > r1 * 1.5f && r2 > l2 * 1.5f, "FADE OUT: repeat 1 leans left, repeat 2 right (L/R " + juce::String (l1 / juce::jmax (1e-6f, r1), 2) + ", " + juce::String (r2 / juce::jmax (1e-6f, l2), 2) + ")");
+        const float e0 = stepRms (out, 0, 0) + stepRms (out, 1, 0), e3 = stepRms (out, 0, 3) + stepRms (out, 1, 3);
+        check (e3 < e0 * 0.6f, "FADE OUT: the last repeat is quieter than the first hit (" + juce::String (juce::Decibels::gainToDecibels (e3 / e0), 1) + " dB)");
+    }
+    {
+        auto [p, out] = runWith (100.0f, ac::moveFadeIn);
+        const float e0 = stepRms (out, 0, 0) + stepRms (out, 1, 0), e3 = stepRms (out, 0, 3) + stepRms (out, 1, 3);
+        check (e0 < e3 * 0.6f, "FADE IN: the roll swells up (first " + juce::String (juce::Decibels::gainToDecibels (e0 / e3), 1) + " dB under the last)");
+    }
+    {
+        auto [p, out] = runWith (100.0f, ac::moveGater);
+        // Inside one held chop the gater makes 1/32 dips: count big level drops in 2 ms windows over the first 16th.
+        const int win = (int) (0.002 * SR);
+        int dips = 0; float prev = -1.0f;
+        for (int a = 0; a + win < (int) (0.25 * 60.0 / bpm * SR); a += win)
+        {
+            const float r = out.getRMSLevel (0, a, win);
+            if (prev > 0.0f && r < prev * 0.3f) ++dips;
+            prev = r;
+        }
+        check (dips >= 1, "GATER: 1/32 volume chops inside a chop (" + juce::String (dips) + " dips in the first 16th)");
+    }
+    // Manual pan wins over MOVE.
+    {
+        auto p = makeProc();
+        setParam (*p, "space", 0); setParam (*p, "sync", ac::syncOff); setParam (*p, "move", 100.0f);
+        loadVocal (*p, 0, 7);
+        setTestPattern (*p);
+        p->editChop (0, [] (ac::Event& e) { e.pan = 100; });
+        auto out = runRealtime (*p, bpm, (juce::int64) (1.0 * 60.0 / bpm * SR), 512);
+        check (stepRms (out, 0, 0) < 1e-4f && stepRms (out, 1, 0) > 1e-3f, "a chop's own PAN (hard right) wins: left silent");
+    }
+    // Per-chop REPEAT (1/32): the scheduler fires the sub-hits on the 1/32 grid.
+    {
+        auto p = makeProc();
+        setParam (*p, "space", 0); setParam (*p, "sync", ac::syncOff);
+        loadVocal (*p, 0, 7);
+        setTestPattern (*p);
+        auto s = p->getSnapshot();
+        int idx = -1;
+        for (size_t k = 0; k < s->pattern.events.size(); ++k) if (s->pattern.events[k].roll == ac::roll32) idx = (int) k;
+        // count voice starts by looking at energy onsets after silence is impossible (choke), so compare with REPEAT off
+        auto withRoll = runRealtime (*p, bpm, (juce::int64) (4.0 * 60.0 / bpm * SR), 512);
+        p->editChop (idx, [] (ac::Event& e) { e.roll = ac::rollOff; });
+        auto noRoll = runRealtime (*p, bpm, (juce::int64) (4.0 * 60.0 / bpm * SR), 512);
+        const int a = (int) std::ceil (2.0 * 60.0 / bpm * SR), b = a + (int) (0.5 * 60.0 / bpm * SR);
+        float d = 0.0f;
+        for (int i = a; i < b; ++i) d = juce::jmax (d, std::abs (withRoll.getSample (0, i) - noRoll.getSample (0, i)));
+        float before = 0.0f;
+        for (int i = 0; i < a - 10; ++i) before = juce::jmax (before, std::abs (withRoll.getSample (0, i) - noRoll.getSample (0, i)));
+        check (idx >= 0 && d > 0.01f && before < 1e-6f, "REPEAT 1/32 re-triggers the chop for its length (and nothing else changes)");
+    }
+    // No clicks with movement: every shape, MOVE 100, a sine source, every style.
+    const double srcRate = 44100.0;
+    const auto sine = sineSource (srcRate);
+    for (int shape = 0; shape < ac::numMoveShapes; ++shape)
+    {
+        float worstRatio = 0.0f; juce::String worstStyle;
         for (int style = 0; style < ac::numStyles; ++style)
+        {
+            auto p = makeProc();
+            setParam (*p, "style", (float) style); setParam (*p, "bars", 2); setParam (*p, "space", 0); setParam (*p, "gate", 70);
+            setParam (*p, "sync", ac::syncOff); setParam (*p, "move", 100.0f); setParam (*p, "moveShape", (float) shape);
+            p->loadAudio (sine, srcRate, "sine 120bpm.wav", {}, 99);
+            auto s = p->getSnapshot();
+            auto out = runRealtime (*p, 124.0, (juce::int64) (16.0 * 60.0 / 124.0 * SR), 512);
+            int maxSemis = 0;
+            for (auto& e : s->pattern.events) maxSemis = juce::jmax (maxSemis, e.semis);
+            const double f = 220.0 * std::pow (2.0, maxSemis / 12.0);
+            const double natural = 0.8 * s->norm * std::pow (juce::MathConstants<double>::twoPi * f / SR, 2.0);
+            float worst = 0.0f;
+            for (int c = 0; c < 2; ++c)
+                for (int i = 2; i < out.getNumSamples(); ++i)
+                    worst = juce::jmax (worst, std::abs (out.getSample (c, i) - 2.0f * out.getSample (c, i - 1) + out.getSample (c, i - 2)));
+            const float ratio = (float) (worst / (natural * 1.6 + 0.004));
+            if (ratio > worstRatio) { worstRatio = ratio; worstStyle = ac::styleName (style); }
+        }
+        check (worstRatio < 1.0f, juce::String ("no clicks with MOVE 100 / ") + ac::moveShapeName (shape) + " in all " + juce::String (ac::numStyles)
+                                   + " styles (worst " + juce::String (worstRatio * 100.0f, 0) + " % of the click limit, " + worstStyle + ")");
+    }
+}
+
+// ── 9. v1.1: manual editing ──────────────────────────────────────────────────
+static bool slicesSane (const ac::Snapshot& s)
+{
+    const int minLen = (int) std::ceil (ac::minSliceSeconds * s.source->rate);
+    for (size_t i = 0; i < s.slices.size(); ++i)
+    {
+        const auto& x = s.slices[i];
+        if (x.start < 0 || x.end > s.source->buf.getNumSamples() || x.length() < minLen) return false;
+        if (i > 0 && x.start < s.slices[i - 1].end) return false;
+    }
+    for (auto& e : s.pattern.events) if (e.slice < 0 || e.slice >= (int) s.slices.size()) return false;
+    return s.pattern.numSlices == (int) s.slices.size();
+}
+
+static void editTests()
+{
+    std::printf ("\n== v1.1 Manual editing (slices, chops, undo) ==\n");
+    auto p = makeProc();
+    loadVocal (*p, 1, 99);
+    auto s0 = p->getSnapshot();
+    const int n0 = (int) s0->slices.size();
+
+    // Slice count.
+    bool countOk = true;
+    for (int n : { 1, 2, 4, 8, 16, 24 })
+    {
+        p->setSliceCount (n);
+        auto s = p->getSnapshot();
+        if (! slicesSane (*s)) countOk = false;
+        if ((int) s->slices.size() != n && n <= 16) countOk = false;
+    }
+    check (countOk, "SLICES - / +: exactly 1, 2, 4, 8, 16 slices (24 -> " + juce::String ((int) p->getSnapshot()->slices.size()) + "), never overlapping, pattern re-made to match");
+    p->resetSlices();
+    check ((int) p->getSnapshot()->slices.size() == n0, "back to auto slices (" + juce::String (n0) + ")");
+
+    // Move a marker: clamped, neighbours follow, sorted.
+    {
+        auto s = p->getSnapshot();
+        const int i = juce::jmin (2, (int) s->slices.size() - 1);
+        const int before = s->slices[(size_t) i].start;
+        p->moveMarker (i, before + 2000);
+        auto a = p->getSnapshot();
+        p->moveMarker (i, -100000);   // way past the slice before: clamped
+        auto b = p->getSnapshot();
+        check (a->slices[(size_t) i].start == before + 2000 && slicesSane (*a) && slicesSane (*b) && b->slices[(size_t) i].start > b->slices[(size_t) i - 1].start,
+               "drag a slice line: moves, stays after the line before, nothing overlaps");
+        p->undo(); p->undo();
+        check (p->getSnapshot()->slices[(size_t) i].start == before, "UNDO puts the line back");
+    }
+    // Add / remove a marker: chops keep pointing at the same audio.
+    {
+        auto s = p->getSnapshot();
+        const auto& big = *std::max_element (s->slices.begin(), s->slices.end(), [] (const ac::Slice& x, const ac::Slice& y) { return x.length() < y.length(); });
+        const int bigIdx = (int) (&big - s->slices.data());
+        const int mid = big.start + big.length() / 2;
+        std::vector<int> startsBefore;
+        for (auto& e : s->pattern.events) startsBefore.push_back (s->slices[(size_t) e.slice].start);
+        const int idx = p->addMarker (mid);
+        auto a = p->getSnapshot();
+        bool same = idx == bigIdx + 1 && a->slices.size() == s->slices.size() + 1;
+        for (size_t k = 0; same && k < a->pattern.events.size(); ++k) same = a->slices[(size_t) a->pattern.events[k].slice].start == startsBefore[k];
+        check (same && slicesSane (*a), "double-click adds a line: the slice splits, every chop still plays the same start");
+        p->removeMarker (idx);
+        auto b = p->getSnapshot();
+        check (b->slices.size() == s->slices.size() && b->slices[(size_t) bigIdx].start == big.start && b->slices[(size_t) bigIdx].end == big.end && slicesSane (*b),
+               "remove the line again: back to the same slices");
+        while (p->getSnapshot()->slices.size() > 1) p->removeMarker (0);
+        check (p->getSnapshot()->slices.size() == 1 && ! p->removeMarker (0) && slicesSane (*p->getSnapshot()), "can remove lines down to one slice, never zero");
+        while (p->undo()) {}
+        check (p->getSnapshot()->slices.size() == s0->slices.size(), "UNDO all the way back");
+    }
+    // Chops in the lane.
+    {
+        p->chopWithSeed (31);
+        auto s = p->getSnapshot();
+        int empty = -1;
+        for (int st = 0; st < s->pattern.bars * 16 && empty < 0; ++st) if (ac::eventAtStep (s->pattern, st) < 0) empty = st;
+        const bool added = p->addChop (empty, 2);
+        auto a = p->getSnapshot();
+        const int ai = ac::eventAtStep (a->pattern, empty);
+        check (added && ai >= 0 && a->pattern.events[(size_t) ai].slice == 2 && a->pattern.edited && a->pattern.events.size() == s->pattern.events.size() + 1,
+               "click an empty step: a chop is added (slice 3), pattern marked EDITED");
+        check (! p->addChop (empty, 0), "clicking a step that has a chop doesn't stack another");
+        int target = -1;
+        for (int st = a->pattern.bars * 16 - 1; st >= 0 && target < 0; --st) if (ac::eventAtStep (a->pattern, st) < 0) target = st;
+        p->moveChop (ai, target);
+        auto b = p->getSnapshot();
+        check (ac::eventAtStep (b->pattern, target) >= 0 && ac::eventAtStep (b->pattern, empty) < 0, "drag a chop to another step");
+        p->removeChops (target);
+        check (p->getSnapshot()->pattern.events.size() == s->pattern.events.size(), "right-click removes it");
+        // Bars change keeps an edited pattern (repeats it) instead of re-rolling.
+        setParam (*p, "bars", 2); p->regenerateIfNeeded();
+        auto c = p->getSnapshot();
+        bool repeated = c->pattern.bars == 4 && c->pattern.events.size() == 2 * s->pattern.events.size();
+        check (repeated, "EDITED pattern + 4 BARS: your 2 bars repeat (no re-roll)");
+        // Chop settings round trip through the saved session.
+        p->editChop (0, [] (ac::Event& e) { e.semis = 7; e.pan = -60; e.level = 70; e.reverse = true; e.roll = ac::roll16T; e.len = 36; });
+        setParam (*p, "move", 80.0f); setParam (*p, "moveShape", (float) ac::movePingPong); setParam (*p, "style", ac::jerseyClub);
+        p->regenerateIfNeeded();   // style changed: a new pattern (edits kept on the UNDO list)
+        check (! p->getSnapshot()->pattern.edited && p->getSnapshot()->pattern.style == ac::jerseyClub, "new style replaces the edits ...");
+        p->undo();
+        check (p->getSnapshot()->pattern.edited && p->getSnapshot()->pattern.events[0].semis == 7
+                   && (int) p->apvts.getRawParameterValue ("style")->load() == s->pattern.style,
+               "... and UNDO brings them back (STYLE key follows)");
+        juce::MemoryBlock st;
+        p->getStateInformation (st);
+        auto q = makeProc();
+        q->setStateInformation (st.getData(), (int) st.getSize());
+        q->regenerateIfNeeded();
+        auto pa = p->getSnapshot(), pb = q->getSnapshot();
+        const auto& e = pb->pattern.events[0];
+        check (pa->pattern == pb->pattern && e.semis == 7 && e.pan == -60 && e.level == 70 && e.reverse && e.roll == ac::roll16T && e.len == 36,
+               "saved session keeps hand edits (pitch, pan, volume, reverse, repeat, length)");
+        check ((int) q->apvts.getRawParameterValue ("moveShape")->load() == ac::movePingPong && q->apvts.getRawParameterValue ("move")->load() == 80.0f,
+               "saved session keeps MOVE + shape");
+        juce::AudioBuffer<float> ra, rb;
+        p->render (ra, SR, 126.0); q->render (rb, SR, 126.0);
+        float diff = ra.getNumSamples() == rb.getNumSamples() ? 0.0f : 1.0f;
+        for (int ch = 0; ch < 2 && diff == 0.0f; ++ch) for (int i = 0; i < ra.getNumSamples(); ++i) diff = juce::jmax (diff, std::abs (ra.getSample (ch, i) - rb.getSample (ch, i)));
+        check (diff == 0.0f && ra.getMagnitude (0, ra.getNumSamples()) > 0.01f, "restored edited session sounds identical");
+        // Edited slices survive too.
+        q->moveMarker (1, q->getSnapshot()->slices[1].start + 1500);
+        juce::MemoryBlock st2; q->getStateInformation (st2);
+        auto r = makeProc(); r->setStateInformation (st2.getData(), (int) st2.getSize()); r->regenerateIfNeeded();
+        check (r->getSnapshot()->slices[1].start == q->getSnapshot()->slices[1].start && r->getSnapshot()->pattern == q->getSnapshot()->pattern,
+               "saved session keeps moved slice lines");
+    }
+    // Old (v1.0) pattern strings still load.
+    {
+        const auto old = ac::Pattern::fromString ("1|1|2|4242|12|0,10,3,0,0,100;12,10,3,0,0,85;");
+        check (old.bars == 2 && old.events.size() == 2 && old.events[1].rep == 1 && old.events[0].pan == 0 && ! old.edited, "v1.0 sessions' pattern format still loads");
+    }
+    // Audition: a slice plays while the transport is stopped.
+    {
+        auto a = makeProc(); loadVocal (*a, 0, 3);
+        PH ph; ph.playing = false; a->setPlayHead (&ph);
+        a->audition (1);
+        juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer mb;
+        float mx = 0.0f;
+        for (int i = 0; i < 40; ++i) { a->processBlock (b, mb); mx = juce::jmax (mx, b.getMagnitude (0, 512)); }
+        auto l = makeProc (hz::LicenceInfo::none); loadVocal (*l, 0, 3); l->setPlayHead (&ph); l->audition (1);
+        float lm = 0.0f;
+        for (int i = 0; i < 40; ++i) { l->processBlock (b, mb); lm = juce::jmax (lm, b.getMagnitude (0, 512)); }
+        a->setPlayHead (nullptr); l->setPlayHead (nullptr);
+        check (mx > 0.05f && lm == 0.0f, "click a slice: you hear it (transport stopped); locked = still silent");
+    }
+}
+
+// ── v1.0 regression: the first five styles at MOVE 0 must render exactly like 1.0 did ──
+static void legacy (const juce::File& dir)
+{
+    std::printf ("\n== Legacy renders (v1.0 demo settings, MOVE 0) ==\n");
+    const double bpms[] = { 124.0, 126.0, 128.0, 125.0, 130.0 };
+    for (int v = 0; v < 3; ++v)
+        for (int style = 0; style < 5; ++style)
         {
             auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
             setParam (*p, "style", (float) style); setParam (*p, "bars", 2);
-            setParam (*p, "swing", ac::styleSwing (style)); setParam (*p, "space", ac::styleSpace (style));
-            loadVocal (*p, v, 2026 + (uint32_t) (v * 10 + style));
+            setParam (*p, "swing", ac::styleSwing (style)); setParam (*p, "space", ac::styleSpace (style)); setParam (*p, "move", 0.0f);
+            const char* names[] = { "90s-piano-house", "prospa-rum-coke", "miami-1980s" };
+            if (! loadPath (*p, legacyPath (v), 2026 + (uint32_t) (v * 10 + style), false)) continue;
             p->ensureStretched (bpms[style]);
             juce::AudioBuffer<float> r;
             if (! p->render (r, 44100.0, bpms[style])) continue;
-            auto name = juce::String (vocalNames[v]) + " - " + juce::String (ac::styleName (style)).toLowerCase().replace (" ", "-")
-                        + " - " + juce::String ((int) bpms[style]) + "bpm.wav";
-            // Two passes of the 4-bar loop so it's easy to judge the loop point.
             juce::AudioBuffer<float> two (2, r.getNumSamples() * 2);
             for (int c = 0; c < 2; ++c) { two.copyFrom (c, 0, r, c, 0, r.getNumSamples()); two.copyFrom (c, r.getNumSamples(), r, c, 0, r.getNumSamples()); }
-            writeWav (dir.getChildFile (name), two, 44100.0);
-            ++written;
-            std::printf ("    %s  (%d chops, loop %.1f BPM, peak %.2f)\n", name.toRawUTF8(), (int) p->getSnapshot()->pattern.events.size(),
-                         p->getSnapshot()->loopBpm, r.getMagnitude (0, r.getNumSamples()));
+            writeWav (dir.getChildFile (juce::String (names[v]) + " - " + juce::String (ac::styleName (style)).toLowerCase().replace (" ", "-")
+                                        + " - " + juce::String ((int) bpms[style]) + "bpm.wav"), two, 44100.0);
         }
-    check (written == 15, "15 demos written to " + dir.getFullPathName());
 }
 
-// ── 8. UI ────────────────────────────────────────────────────────────────────
+// ── 7. Demos ─────────────────────────────────────────────────────────────────
+static void demoRender (ACP& p, const juce::File& f, double bpm)
+{
+    p.ensureStretched (bpm);
+    juce::AudioBuffer<float> r;
+    if (! p.render (r, 44100.0, bpm)) return;
+    // Two passes of the loop so it's easy to judge the loop point.
+    juce::AudioBuffer<float> two (2, r.getNumSamples() * 2);
+    for (int c = 0; c < 2; ++c) { two.copyFrom (c, 0, r, c, 0, r.getNumSamples()); two.copyFrom (c, r.getNumSamples(), r, c, 0, r.getNumSamples()); }
+    writeWav (f, two, 44100.0);
+}
+
+static std::unique_ptr<ACP> demoProc (int style, int v, uint32_t seed)
+{
+    auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
+    setParam (*p, "style", (float) style); setParam (*p, "bars", 2);
+    setParam (*p, "swing", ac::styleSwing (style)); setParam (*p, "space", ac::styleSpace (style)); setParam (*p, "move", ac::styleMove (style));
+    loadVocal (*p, v, seed);
+    return p;
+}
+
+static void demos (const juce::File& dir)
+{
+    std::printf ("\n== Demo WAVs (every style x every vocal, 4 bars, style defaults) ==\n");
+    int written = 0;
+    for (int v = 0; v < 3; ++v)
+    {
+        // The dry vocal, for comparison.
+        juce::File (vocalPath (v)).copyFileTo (dir.getChildFile ("00 dry vocals").getChildFile (juce::String (vocalNames[v]) + " - dry.wav"));
+        for (int style = 0; style < ac::numStyles; ++style)
+        {
+            auto p = demoProc (style, v, 2026 + (uint32_t) (v * 10 + style));
+            const auto& si = ac::styleInfo (style);
+            const auto f = dir.getChildFile (juce::String (style < 5 ? "01 styles (from 1.0)" : "02 new styles"))
+                               .getChildFile (juce::String (ac::browseIndexOf (style) + 1).paddedLeft ('0', 2) + " " + juce::String (si.name).toLowerCase().replace (" ", "-").replace ("&", "and")
+                                              + " - " + vocalNames[v] + " - " + juce::String ((int) si.bpm) + "bpm.wav");
+            demoRender (*p, f, si.bpm);
+            if (f.existsAsFile()) ++written;
+        }
+    }
+    check (written == 3 * ac::numStyles, juce::String (written) + " style demos written to " + dir.getFullPathName());
+
+    // Stutter movement: the same Stutter House pattern, MOVE off / style default / every shape at 100 %.
+    int mv = 0;
+    for (int v = 0; v < 2; ++v)
+    {
+        struct M { const char* name; float move; int shape; };
+        const M ms[] = { { "1 move off", 0.0f, ac::moveAuto }, { "2 move auto 70 (default)", 70.0f, ac::moveAuto }, { "3 move auto 100", 100.0f, ac::moveAuto },
+                         { "4 fade out 100", 100.0f, ac::moveFadeOut }, { "5 fade in 100", 100.0f, ac::moveFadeIn },
+                         { "6 ping-pong 100", 100.0f, ac::movePingPong }, { "7 gater 70", 70.0f, ac::moveGater } };
+        for (auto& m : ms)
+        {
+            auto p = demoProc (ac::stutterHouse, v, 77);
+            setParam (*p, "bars", 2); p->regenerateIfNeeded();
+            setParam (*p, "move", m.move); setParam (*p, "moveShape", (float) m.shape);
+            const auto f = dir.getChildFile ("03 stutter movement").getChildFile (juce::String ("stutter-house - ") + vocalNames[v] + " - " + m.name + ".wav");
+            demoRender (*p, f, 132.0);
+            if (f.existsAsFile()) ++mv;
+        }
+    }
+    check (mv == 14, "14 stutter-movement demos written");
+
+    // Hand edits: AUTO pattern vs the same with a few chops changed by hand.
+    {
+        auto p = demoProc (ac::stutterHouse, 0, 77);
+        demoRender (*p, dir.getChildFile ("04 manual edits").getChildFile ("1 auto.wav"), 132.0);
+        p->setSliceCount (6);
+        demoRender (*p, dir.getChildFile ("04 manual edits").getChildFile ("2 six slices.wav"), 132.0);
+        auto s = p->getSnapshot();
+        for (int step : { 3, 7, 11, 15 }) p->removeChops (step);
+        p->addChop (6, 1); p->addChop (14, 2);
+        s = p->getSnapshot();
+        for (size_t k = 0; k < s->pattern.events.size(); ++k)
+        {
+            const int step = s->pattern.events[k].tick / ac::ticksPerStep;
+            if (step == 14) p->editChop ((int) k, [] (ac::Event& e) { e.roll = ac::roll32; e.len = 24; e.semis = 12; });
+            if (step == 6)  p->editChop ((int) k, [] (ac::Event& e) { e.reverse = true; e.pan = -70; });
+        }
+        demoRender (*p, dir.getChildFile ("04 manual edits").getChildFile ("3 hand edited (reverse + pan on step 7, 1-32 repeat +12 on step 15).wav"), 132.0);
+    }
+}
+
 static void snapshots (const juce::File& outDir)
 {
     std::printf ("\n== UI snapshots ==\n");
-    auto snap = [&] (const char* name, int licKind, const char* panel, bool vocal, std::function<void (ACP&)> setup)
+    auto snap = [&] (const char* name, int licKind, const char* panel, bool vocal, std::function<void (ACP&)> setup,
+                     std::function<void (AutoChopAudioProcessorEditor&)> ui = nullptr)
     {
         auto p = makeProc (licKind);
         if (vocal) loadVocal (*p, 0, 4242);
@@ -476,10 +851,14 @@ static void snapshots (const juce::File& outDir)
         ProPanel* pp = nullptr;
         for (auto* c : ed->getChildren()) if (auto* x = dynamic_cast<ProPanel*> (c)) pp = x;
         if (pp != nullptr) { if (panel != nullptr) pp->show (panel); else pp->setVisible (false); }
+        if (ui) if (auto* ae = dynamic_cast<AutoChopAudioProcessorEditor*> (ed.get())) ui (*ae);
+        // Overlays (the style browser) may sit over the screen + style row on purpose.
+        StyleBrowser* br = nullptr;
+        for (auto* c : ed->getChildren()) if (auto* x = dynamic_cast<StyleBrowser*> (c)) br = x;
         // Overlap check: no two visible controls intersect, all inside the window.
         int overlaps = 0;
         juce::Array<juce::Component*> kids;
-        for (auto* c : ed->getChildren()) if (c->isVisible() && c != pp) kids.add (c);
+        for (auto* c : ed->getChildren()) if (c->isVisible() && c != pp && c != br) kids.add (c);
         for (int i = 0; i < kids.size(); ++i)
         {
             if (! ed->getLocalBounds().contains (kids[i]->getBounds())) ++overlaps;
@@ -503,6 +882,13 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-7-pro-empty.png", hz::LicenceInfo::pro, nullptr, false, nullptr);
     snap ("ui-8-trial-ended-panel.png", hz::LicenceInfo::trialExpired, "", true, nullptr);
     snap ("ui-9-pro-panel.png", hz::LicenceInfo::pro, "", true, nullptr);
+    snap ("ui-10-style-browser.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::stutterDark); p.regenerateIfNeeded(); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showBrowser (true); });
+    snap ("ui-11-chop-controls.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
+          { setParam (p, "style", ac::stutterHouse); p.regenerateIfNeeded();
+            p.editChop (2, [] (ac::Event& e) { e.semis = 7; e.pan = -40; e.roll = ac::roll32; e.len = 24; }); },
+          [] (AutoChopAudioProcessorEditor& e) { e.openChopAt (2); });
+    snap ("ui-12-jersey-club.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::jerseyClub); setParam (p, "move", 50); p.regenerateIfNeeded(); }, nullptr);
     // Licence states (Launch prep renders)
     snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, true, nullptr);
     snap ("licence-2-free-panel.png", hz::LicenceInfo::none, "", true, nullptr);
@@ -549,6 +935,22 @@ int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
+    if (argc > 2 && juce::String (argv[1]) == "legacy") { legacy (juce::File (juce::String (argv[2]))); return 0; }
+    if (argc > 2 && juce::String (argv[1]) == "demos") { demos (juce::File (juce::String (argv[2]))); return failures == 0 ? 0 : 1; }
+    if (argc > 2 && juce::String (argv[1]) == "standalonestate")
+    {
+        // Pre-load a sample into the Standalone app's saved session (same file/key JUCE's StandaloneFilterApp uses).
+        AutoChopAudioProcessor proc; proc.setPlayConfigDetails (0, 2, 44100.0, 512); proc.prepareToPlay (44100.0, 512);
+        juce::String err;
+        if (! proc.loadFile (juce::File (juce::String (argv[2])), err)) { std::printf ("load failed: %s\n", err.toRawUTF8()); return 1; }
+        juce::Thread::sleep (1500);
+        juce::MemoryBlock mb; proc.getStateInformation (mb);
+        juce::PropertiesFile::Options o; o.applicationName = "AutoChop"; o.filenameSuffix = ".settings";
+        o.osxLibrarySubFolder = "Application Support"; o.folderName = "";
+        juce::PropertiesFile pf (o); pf.setValue ("filterState", mb.toBase64Encoding()); pf.saveIfNeeded();
+        std::printf ("wrote %s (%d bytes state)\n", pf.getFile().getFullPathName().toRawUTF8(), (int) mb.getSize());
+        return 0;
+    }
     const juce::File outDir (argc > 1 ? juce::String (argv[1]) : juce::File::getCurrentWorkingDirectory().getFullPathName());
     outDir.createDirectory();
     const bool quick = argc > 2 && juce::String (argv[2]) == "quick";
@@ -560,6 +962,8 @@ int main (int argc, char** argv)
     determinismTests();
     renderTests();
     gateTests();
+    moveTests();
+    editTests();
     if (! quick) demos (outDir.getChildFile ("demos"));
     snapshots (outDir);
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <optional>
+#include <functional>
 #include "Features.h"
 #include "ChopCore.h"
 #include "ChopEngine.h"
@@ -61,6 +62,21 @@ public:
     void regenerateIfNeeded();                   // style / bars changed -> same seed, new pattern
     void setLoopBpm (double bpm);                // 0 = back to the detected tempo
     ac::Snapshot::Ptr getSnapshot() const;
+
+    // ── Manual editing (message thread). Every change can be undone (UNDO on the screen). ──
+    // A drag calls with undoable = true once at the start, then false while it moves.
+    bool moveMarker (int slice, int newStart, bool undoable = true);
+    int  addMarker (int sample);                 // new slice index or -1
+    bool removeMarker (int slice);
+    bool setSliceCount (int n);                  // re-slices to n and re-rolls the pattern (same seed + style)
+    bool resetSlices();                          // back to the detected slices
+    bool addChop (int step, int slice);
+    bool removeChops (int step);
+    bool moveChop (int eventIndex, int step, bool undoable = true);
+    bool editChop (int eventIndex, const std::function<void (ac::Event&)>& change, bool undoable = true);
+    bool undo();
+    bool canUndo() const { return ! undoStack.empty(); }
+    void audition (int slice) { auditionReq.store (slice); }   // plays the slice once (audio thread picks it up)
     bool ensureStretched (double hostBpm);       // synchronous (render + tests)
 
     // Render one loop of the pattern exactly as it plays (second pass, so echo / reverb tails wrap).
@@ -93,6 +109,14 @@ private:
     std::atomic<float>* pStyle = nullptr; std::atomic<float>* pBars = nullptr; std::atomic<float>* pPitch = nullptr;
     std::atomic<float>* pTone = nullptr; std::atomic<float>* pSwing = nullptr; std::atomic<float>* pGate = nullptr;
     std::atomic<float>* pSpace = nullptr; std::atomic<float>* pMix = nullptr; std::atomic<float>* pSync = nullptr;
+    std::atomic<float>* pMove = nullptr; std::atomic<float>* pMoveShape = nullptr;
+
+    struct UndoStep { std::vector<ac::Slice> slices; ac::Pattern pattern; };
+    std::vector<UndoStep> undoStack;             // message thread (under editLock)
+    void pushUndo (const ac::Snapshot& s);
+    bool applyEdit (bool undoable, const std::function<bool (ac::Snapshot&)>& change);
+    void setChoice (const char* id, int index);
+    std::atomic<int> auditionReq { -1 };
 
     juce::CriticalSection editLock;              // writers (message thread, stretch worker, setState)
     mutable juce::SpinLock swapLock;             // guards `current` (the audio thread only try-locks)

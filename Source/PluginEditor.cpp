@@ -491,7 +491,7 @@ void ProPanel::paint (juce::Graphics& g)
     glowText (g, sub, { x, c.getY() + 78.0f, w, 18.0f }, juce::Justification::centredLeft, k == hz::LicenceInfo::trialExpired ? Pal::warn : Pal::accent);
 
     const char* feats[] = { "Drop in a vocal loop: it finds the syllables and slices it",
-                            "Five chop styles, from deep house to stutter house",
+                            "16 chop styles, from stutter house to jersey club",
                             "Locks to your DAW tempo, with swing, gate and space",
                             "Drag the result into your track as audio" };
     g.setFont (Fonts::silkMed (16.0f, 0.03f));
@@ -548,6 +548,205 @@ void ChopDisplay::buildPeaks (const ac::Snapshot& s, int width)
     }
 }
 
+static void pill (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& t, bool hot, bool enabled = true)
+{
+    const auto c = Pal::accent.withAlpha (enabled ? 1.0f : 0.35f);
+    g.setColour (c.withAlpha (hot ? 0.25f : 0.1f));
+    g.fillRoundedRectangle (r, r.getHeight() / 2);
+    g.setColour (c.withAlpha (enabled ? 0.75f : 0.3f));
+    g.drawRoundedRectangle (r.reduced (0.5f), r.getHeight() / 2, 1.0f);
+    g.setFont (Fonts::led (11.0f, 0.06f));
+    g.setColour (c);
+    g.drawText (t, r, juce::Justification::centred, false);
+}
+
+int ChopDisplay::brush() const
+{
+    const auto s = proc.getSnapshot();
+    if (s == nullptr || s->slices.empty()) return 0;
+    if (brushSlice >= 0 && brushSlice < (int) s->slices.size()) return brushSlice;
+    // Default: the slice the pattern uses most (its hook).
+    std::vector<int> n (s->slices.size(), 0);
+    for (auto& e : s->pattern.events) if (e.slice >= 0 && e.slice < (int) n.size()) ++n[(size_t) e.slice];
+    return (int) (std::max_element (n.begin(), n.end()) - n.begin());
+}
+
+void ChopDisplay::selectEvent (int idx)
+{
+    const auto s = proc.getSnapshot();
+    selectedTick = s != nullptr && idx >= 0 && idx < (int) s->pattern.events.size() ? s->pattern.events[(size_t) idx].tick : -1;
+    repaint();
+}
+
+int ChopDisplay::sampleAt (float x) const
+{
+    return viewFrom + (int) std::llround ((double) (x - waveR.getX()) / juce::jmax (1.0f, waveR.getWidth()) * viewLen);
+}
+
+ChopDisplay::Hit ChopDisplay::hitTest (juce::Point<float> pt) const
+{
+    Hit h;
+    const auto s = proc.getSnapshot();
+    if (s == nullptr || ! s->hasAudio()) return h;
+    if (minusR.contains (pt)) { h.zone = pillMinus; return h; }
+    if (plusR.contains (pt))  { h.zone = pillPlus; return h; }
+    if (undoR.contains (pt))  { h.zone = pillUndo; return h; }
+    if (waveR.expanded (0.0f, 6.0f).contains (pt))
+    {
+        int best = -1; float bd = 5.0f;
+        for (size_t i = 0; i < markerX.size(); ++i)
+            if (std::abs (markerX[i] - pt.x) <= bd) { bd = std::abs (markerX[i] - pt.x); best = (int) i; }
+        if (best >= 0) { h.zone = marker; h.index = best; return h; }
+        h.zone = wave;
+        const int smp = sampleAt (pt.x);
+        for (size_t i = 0; i < s->slices.size(); ++i)
+            if (smp >= s->slices[i].start && smp < s->slices[i].end) h.index = (int) i;
+        return h;
+    }
+    if (laneR.expanded (0.0f, 4.0f).contains (pt))
+    {
+        const auto& pat = s->pattern;
+        const float swing = proc.apvts.getRawParameterValue ("swing")->load();
+        const float gate = proc.apvts.getRawParameterValue ("gate")->load();
+        const float totalBeats = (float) pat.bars * 4.0f;
+        // On a chop block?
+        for (int i = (int) pat.events.size(); --i >= 0;)
+        {
+            const auto& e = pat.events[(size_t) i];
+            const float x0 = laneR.getX() + (float) ac::tickToBeats (e.tick, swing) / totalBeats * laneR.getWidth();
+            const float w = juce::jmax (6.0f, (float) e.len * gate / 100.0f / (float) pat.lengthTicks() * laneR.getWidth());
+            if (pt.x >= x0 && pt.x < x0 + w) { h.zone = chop; h.index = i; break; }
+        }
+        h.step = juce::jlimit (0, laneSteps - 1, (int) std::floor ((pt.x - laneR.getX()) / laneR.getWidth() * laneSteps));
+        if (h.zone != chop) { h.zone = lane; const int e = ac::eventAtStep (pat, h.step); if (e >= 0) { h.zone = chop; h.index = e; } }
+        return h;
+    }
+    return h;
+}
+
+void ChopDisplay::mouseMove (const juce::MouseEvent& e)
+{
+    const auto h = hitTest (e.position);
+    if (h.zone != hover.zone || h.index != hover.index || h.step != hover.step) { hover = h; repaint(); }
+    setMouseCursor (h.zone == marker ? juce::MouseCursor::LeftRightResizeCursor
+                    : (h.zone == none ? juce::MouseCursor::NormalCursor : juce::MouseCursor::PointingHandCursor));
+}
+
+void ChopDisplay::mouseExit (const juce::MouseEvent&) { hover = {}; repaint(); }
+
+void ChopDisplay::mouseDown (const juce::MouseEvent& e)
+{
+    grabKeyboardFocus();
+    press = hitTest (e.position);
+    dragStarted = false;
+    auto msg = [this] (const juce::String& t, bool err = false) { if (onMessage) onMessage (t, err); };
+    const auto s = proc.getSnapshot();
+    if (s == nullptr || ! s->hasAudio()) return;
+    const bool right = e.mods.isPopupMenu();
+    switch (press.zone)
+    {
+        case pillMinus: if (proc.setSliceCount ((int) s->slices.size() - 1)) msg (juce::String ((int) proc.getSnapshot()->slices.size()) + " SLICES: NEW PATTERN"); break;
+        case pillPlus:  if (proc.setSliceCount ((int) s->slices.size() + 1)) msg (juce::String ((int) proc.getSnapshot()->slices.size()) + " SLICES: NEW PATTERN");
+                        else msg ("NO MORE ROOM TO SLICE", true); break;
+        case pillUndo:  if (proc.undo()) msg ("UNDONE"); else msg ("NOTHING TO UNDO", true); break;
+        case marker:
+            if (right) { if (proc.removeMarker (press.index)) msg ("SLICE LINE REMOVED"); press = {}; }
+            break;
+        case wave:
+            if (right)
+            {
+                const int smp = sampleAt (e.position.x);
+                juce::PopupMenu m;
+                m.addItem (1, "Add a slice line here");
+                m.addItem (2, "Back to auto slices");
+                m.addItem (3, "Undo", proc.canUndo());
+                juce::Component::SafePointer<ChopDisplay> safe (this);
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, smp] (int r)
+                {
+                    if (safe == nullptr) return;
+                    if (r == 1) safe->proc.addMarker (smp);
+                    if (r == 2) safe->proc.resetSlices();
+                    if (r == 3) safe->proc.undo();
+                });
+            }
+            else if (press.index >= 0) { brushSlice = press.index; proc.audition (press.index); }
+            break;
+        case chop:
+            if (right) { const int step = s->pattern.events[(size_t) press.index].tick / ac::ticksPerStep; proc.removeChops (step); selectedTick = -1; msg ("CHOP REMOVED"); press = {}; }
+            else selectedTick = s->pattern.events[(size_t) press.index].tick;
+            break;
+        case lane:
+            if (! right && proc.addChop (press.step, brush()))
+            {
+                selectedTick = press.step * ac::ticksPerStep;
+                proc.audition (brush());
+            }
+            break;
+        case none: if (onCloseChop) onCloseChop(); break;
+        default: break;
+    }
+    repaint();
+}
+
+void ChopDisplay::mouseDrag (const juce::MouseEvent& e)
+{
+    if (e.getDistanceFromDragStart() < 3 && ! dragStarted) return;
+    if (press.zone == marker)
+    {
+        proc.moveMarker (press.index, sampleAt (e.position.x), ! dragStarted);
+        dragStarted = true;
+        repaint();
+    }
+    else if (press.zone == chop)
+    {
+        const auto s = proc.getSnapshot();
+        int idx = -1;
+        for (size_t k = 0; k < s->pattern.events.size(); ++k) if (s->pattern.events[k].tick == selectedTick) idx = (int) k;
+        const int step = juce::jlimit (0, laneSteps - 1, (int) std::floor ((e.position.x - laneR.getX()) / laneR.getWidth() * laneSteps));
+        if (idx >= 0 && proc.moveChop (idx, step, ! dragStarted))
+        {
+            dragStarted = true;
+            selectedTick = step * ac::ticksPerStep + selectedTick % ac::ticksPerStep;
+        }
+        repaint();
+    }
+}
+
+void ChopDisplay::mouseUp (const juce::MouseEvent&) { press = {}; dragStarted = false; }
+
+void ChopDisplay::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    const auto h = hitTest (e.position);
+    auto msg = [this] (const juce::String& t, bool err = false) { if (onMessage) onMessage (t, err); };
+    if (h.zone == marker) { if (proc.removeMarker (h.index)) msg ("SLICE LINE REMOVED"); }
+    else if (h.zone == wave)
+    {
+        const int idx = proc.addMarker (sampleAt (e.position.x));
+        if (idx >= 0) { brushSlice = idx; msg ("SLICE LINE ADDED"); }
+        else msg ("TOO CLOSE TO ANOTHER LINE", true);
+    }
+    else if (h.zone == chop)
+    {
+        selectEvent (h.index);
+        if (onOpenChop) onOpenChop();
+    }
+    repaint();
+}
+
+bool ChopDisplay::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress::escapeKey) { if (onCloseChop) onCloseChop(); return true; }
+    if ((k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) && selectedTick >= 0)
+    {
+        proc.removeChops (selectedTick / ac::ticksPerStep);
+        selectedTick = -1;
+        repaint();
+        return true;
+    }
+    if (k.getModifiers().isCommandDown() && k.getKeyCode() == 'Z') { proc.undo(); repaint(); return true; }
+    return false;
+}
+
 void ChopDisplay::paint (juce::Graphics& g)
 {
     auto area = getLocalBounds().toFloat();
@@ -560,6 +759,8 @@ void ChopDisplay::paint (juce::Graphics& g)
     const auto s = proc.getSnapshot();
     auto in = area.reduced (16.0f, 10.0f);
     auto head = in.removeFromTop (16.0f);
+    minusR = plusR = undoR = waveR = laneR = {};
+    markerX.clear();
 
     if (s == nullptr || ! s->hasAudio())
     {
@@ -577,22 +778,56 @@ void ChopDisplay::paint (juce::Graphics& g)
     const float gate = proc.apvts.getRawParameterValue ("gate")->load();
     const int evIdx = proc.uiEvent.load();
     const int curSlice = evIdx >= 0 && evIdx < (int) pat.events.size() ? pat.events[(size_t) evIdx].slice : -1;
+    const int brushNow = brush();
 
+    // Header: [-] N SLICES [+]   STYLE   BARS   #seed  ...  [UNDO]  HOST BPM / hint
     g.setFont (Fonts::led (12.0f, 0.12f));
-    const juce::String left = juce::String ((int) s->slices.size()) + " SLICES   " + ac::styleName (pat.style) + "   " + juce::String (pat.bars)
-                              + (pat.bars == 1 ? " BAR" : " BARS") + "   #" + juce::String (pat.seed % 10000).paddedLeft ('0', 4);
-    glowText (g, left, head, juce::Justification::centredLeft, Pal::accent.withAlpha (0.7f));
-    const int sync = (int) proc.apvts.getRawParameterValue ("sync")->load();
-    glowText (g, "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM   " + ac::syncName (sync),
-              head, juce::Justification::centredRight, Pal::accent.withAlpha (0.7f));
+    minusR = { head.getX(), head.getY(), 22.0f, 16.0f };
+    const juce::String count = juce::String ((int) s->slices.size()) + " SLICES";
+    const float cw = textWidth (Fonts::led (12.0f, 0.12f), count);
+    glowText (g, count, head.withX (minusR.getRight() + 6.0f).withWidth (cw + 4.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.85f));
+    plusR = { minusR.getRight() + 12.0f + cw, head.getY(), 22.0f, 16.0f };
+    pill (g, minusR, "-", hover.zone == pillMinus);
+    pill (g, plusR, "+", hover.zone == pillPlus);
+    g.setFont (Fonts::led (12.0f, 0.12f));
+    const juce::String left = juce::String ("   ") + ac::styleName (pat.style) + "   " + juce::String (pat.bars) + (pat.bars == 1 ? " BAR" : " BARS")
+                              + (pat.edited ? "   EDITED" : "   #" + juce::String (pat.seed % 10000).paddedLeft ('0', 4));
+    glowText (g, left, head.withLeft (plusR.getRight() + 2.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.7f));
+    const float leftEnd = plusR.getRight() + 2.0f + textWidth (Fonts::led (12.0f, 0.12f), left);
 
-    auto lane = in.removeFromBottom (44.0f);
+    juce::String right;
+    switch (hover.zone)
+    {
+        case wave:   right = "CLICK: HEAR IT   DOUBLE-CLICK: ADD A LINE"; break;
+        case marker: right = "DRAG: MOVE   DOUBLE-CLICK: REMOVE"; break;
+        case lane:   right = "CLICK: ADD A CHOP (SLICE " + juce::String (brushNow + 1) + ")"; break;
+        case chop:   right = "DRAG: MOVE   DOUBLE-CLICK: EDIT   RIGHT-CLICK: REMOVE"; break;
+        case pillMinus: right = "FEWER SLICES"; break;
+        case pillPlus:  right = "MORE SLICES"; break;
+        case pillUndo:  right = "UNDO THE LAST CHANGE"; break;
+        default: break;
+    }
+    const auto undoW = 48.0f;
+    const float rw = textWidth (Fonts::led (12.0f, 0.12f), "DRAG: MOVE   DOUBLE-CLICK: EDIT   RIGHT-CLICK: REMOVE");   // fixed: UNDO never moves
+    if (right.isEmpty())
+    {
+        const int sync = (int) proc.apvts.getRawParameterValue ("sync")->load();
+        right = "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM   " + ac::syncName (sync);
+    }
+    g.setFont (Fonts::led (12.0f, 0.12f));
+    glowText (g, right, head, juce::Justification::centredRight, Pal::accent.withAlpha (hover.zone != none ? 0.95f : 0.7f));
+    juce::ignoreUnused (rw);
+    undoR = { leftEnd + 18.0f, head.getY(), undoW, 16.0f };
+    pill (g, undoR, "UNDO", hover.zone == pillUndo, proc.canUndo());
+
+    auto laneA = in.removeFromBottom (44.0f);
     in.removeFromBottom (10.0f);
     in.removeFromTop (6.0f);
-    const auto wave = in;
+    const auto waveArea = in;
+    waveR = waveArea; laneR = laneA;
 
     // Waveform, coloured by slice: used slices lit, unused dim, the one playing glows.
-    const int W = juce::jmax (1, (int) wave.getWidth());
+    const int W = juce::jmax (1, (int) waveArea.getWidth());
     if (peaksFor != s->source.get() || peaksWidth != W || peaksFrom != juce::jmax (0, s->slices.front().start - s->source->buf.getNumSamples() / 50)) buildPeaks (*s, W);
     std::vector<bool> used (s->slices.size(), false);
     for (auto& e : pat.events) if (e.slice >= 0 && e.slice < (int) used.size()) used[(size_t) e.slice] = true;
@@ -601,16 +836,23 @@ void ChopDisplay::paint (juce::Graphics& g)
     const int pad = total / 50;
     const int v0 = juce::jmax (0, s->slices.front().start - pad), v1 = juce::jmin (total, s->slices.back().end + pad);
     const int n = juce::jmax (1, v1 - v0);
+    viewFrom = v0; viewLen = n;
     float pk = 0.02f;
     for (int x = 0; x < W; ++x) pk = juce::jmax (pk, -pMin[(size_t) x], pMax[(size_t) x]);
-    const float mid = wave.getCentreY(), half = wave.getHeight() * 0.5f / pk * 0.92f;
+    const float mid = waveArea.getCentreY(), half = waveArea.getHeight() * 0.5f / pk * 0.92f;
 
-    auto sliceX = [&] (int sample) { return wave.getX() + (float) (sample - v0) / (float) n * wave.getWidth(); };
-    if (curSlice >= 0 && proc.uiPlaying.load())
+    auto sliceX = [&] (int sample) { return waveArea.getX() + (float) (sample - v0) / (float) n * waveArea.getWidth(); };
+    if (curSlice >= 0 && curSlice < (int) s->slices.size() && proc.uiPlaying.load())
     {
         const auto& sl = s->slices[(size_t) curSlice];
         g.setColour (Pal::accent.withAlpha (0.13f));
-        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start), wave.getY(), sliceX (sl.end), wave.getBottom()));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start), waveArea.getY(), sliceX (sl.end), waveArea.getBottom()));
+    }
+    if (hover.zone == wave && hover.index >= 0 && hover.index < (int) s->slices.size())
+    {
+        const auto& sl = s->slices[(size_t) hover.index];
+        g.setColour (Pal::level.withAlpha (0.06f));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start), waveArea.getY(), sliceX (sl.end), waveArea.getBottom()));
     }
     size_t si = 0;
     for (int x = 0; x < W; ++x)
@@ -625,44 +867,74 @@ void ChopDisplay::paint (juce::Graphics& g)
         if (inside && (int) si == curSlice && proc.uiPlaying.load()) c = Pal::level;
         g.setColour (c);
         const float y0 = mid - pMax[(size_t) x] * half, y1 = mid - pMin[(size_t) x] * half;
-        g.fillRect (wave.getX() + (float) x, y0, 1.0f, juce::jmax (1.0f, y1 - y0));
+        g.fillRect (waveArea.getX() + (float) x, y0, 1.0f, juce::jmax (1.0f, y1 - y0));
     }
-    // Slice markers + numbers.
+    // The slice new chops will use: a bar under it.
+    if (brushNow >= 0 && brushNow < (int) s->slices.size())
+    {
+        const auto& sl = s->slices[(size_t) brushNow];
+        g.setColour (Pal::level.withAlpha (0.8f));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start) + 1.0f, waveArea.getBottom() + 2.0f, sliceX (sl.end) - 1.0f, waveArea.getBottom() + 4.0f));
+    }
+    // Slice lines + numbers (a grip on top so they look draggable).
     g.setFont (Fonts::led (10.0f, 0.0f));
     float lastLabel = -100.0f;
     for (size_t i = 0; i < s->slices.size(); ++i)
     {
         const float x = sliceX (s->slices[i].start);
-        g.setColour (Pal::accent.withAlpha (used[i] ? 0.7f : 0.3f));
-        g.fillRect (x, wave.getY(), 1.0f, wave.getHeight());
+        markerX.push_back (x);
+        const bool hot = (hover.zone == marker && hover.index == (int) i) || (press.zone == marker && press.index == (int) i);
+        g.setColour (hot ? Pal::level : Pal::accent.withAlpha (used[i] ? 0.7f : 0.3f));
+        g.fillRect (x, waveArea.getY(), hot ? 2.0f : 1.0f, waveArea.getHeight());
+        juce::Path grip;
+        grip.addTriangle (x - 3.5f, waveArea.getY() - 1.0f, x + 4.5f, waveArea.getY() - 1.0f, x + 0.5f, waveArea.getY() + 4.0f);
+        g.fillPath (grip);
         if (x - lastLabel >= 16.0f)
         {
             g.setColour (Pal::accent.withAlpha (used[i] ? 0.95f : 0.45f));
-            g.drawText (juce::String ((int) i + 1), juce::Rectangle<float> (x + 2.0f, wave.getY() - 2.0f, 20.0f, 11.0f), juce::Justification::centredLeft);
+            g.drawText (juce::String ((int) i + 1), juce::Rectangle<float> (x + 4.0f, waveArea.getY() - 2.0f, 20.0f, 11.0f), juce::Justification::centredLeft);
             lastLabel = x;
         }
     }
 
-    // Pattern lane.
+    // Pattern laneA.
     const float totalBeats = (float) pat.bars * 4.0f;
     const int steps = pat.bars * 16;
+    laneSteps = steps;
+    if (hover.zone == lane && hover.step >= 0)
+    {
+        const float x0 = laneA.getX() + (float) hover.step / steps * laneA.getWidth();
+        g.setColour (Pal::level.withAlpha (0.10f));
+        g.fillRoundedRectangle (juce::Rectangle<float> (x0 + 0.5f, laneA.getY() + 4.0f, laneA.getWidth() / steps - 1.0f, laneA.getHeight() - 8.0f), 2.0f);
+    }
     for (int st = 0; st <= steps; ++st)
     {
-        const float x = lane.getX() + (float) ac::tickToBeats (st * ac::ticksPerStep, 50.0f) / totalBeats * lane.getWidth();
+        const float x = laneA.getX() + (float) ac::tickToBeats (st * ac::ticksPerStep, 50.0f) / totalBeats * laneA.getWidth();
         const float a = st % 16 == 0 ? 0.45f : (st % 4 == 0 ? 0.2f : 0.07f);
         g.setColour (Pal::accent.withAlpha (a));
-        g.fillRect (x, lane.getY(), 1.0f, lane.getHeight());
+        g.fillRect (x, laneA.getY(), 1.0f, laneA.getHeight());
     }
     g.setFont (Fonts::led (10.5f, 0.0f));
     for (size_t i = 0; i < pat.events.size(); ++i)
     {
         const auto& e = pat.events[i];
-        const float x0 = lane.getX() + (float) ac::tickToBeats (e.tick, swing) / totalBeats * lane.getWidth();
-        const float w = juce::jmax (3.0f, (float) e.len * gate / 100.0f / (float) pat.lengthTicks() * lane.getWidth() - 1.0f);
-        auto r = juce::Rectangle<float> (x0 + 0.5f, lane.getY() + 4.0f, juce::jmin (w, lane.getRight() - x0 - 0.5f), lane.getHeight() - 8.0f);
+        const float x0 = laneA.getX() + (float) ac::tickToBeats (e.tick, swing) / totalBeats * laneA.getWidth();
+        const float w = juce::jmax (3.0f, (float) e.len * gate / 100.0f / (float) pat.lengthTicks() * laneA.getWidth() - 1.0f);
+        auto r = juce::Rectangle<float> (x0 + 0.5f, laneA.getY() + 4.0f, juce::jmin (w, laneA.getRight() - x0 - 0.5f), laneA.getHeight() - 8.0f);
         const bool now = (int) i == evIdx && proc.uiPlaying.load();
         g.setColour (Pal::accent.withAlpha (now ? 0.95f : 0.25f + 0.45f * e.level / 100.0f));
         g.fillRoundedRectangle (r, 2.0f);
+        if (e.roll != ac::rollOff)   // per-chop REPEAT: tick marks at the repeat rate
+        {
+            g.setColour (Pal::screen.withAlpha (0.8f));
+            const float stepW = (float) ac::rollTicks (e.roll) / (float) pat.lengthTicks() * laneA.getWidth();
+            for (float x = r.getX() + stepW; x < r.getRight() - 1.0f; x += stepW) g.fillRect (x, r.getBottom() - 6.0f, 1.0f, 6.0f);
+        }
+        if (e.tick == selectedTick)
+        {
+            g.setColour (Pal::level);
+            g.drawRoundedRectangle (r.expanded (1.5f), 3.0f, 1.5f);
+        }
         if (r.getWidth() >= 14.0f)
         {
             juce::String t = juce::String (e.slice + 1);
@@ -680,9 +952,9 @@ void ChopDisplay::paint (juce::Graphics& g)
     {
         double u = std::fmod (proc.uiPpq.load(), (double) totalBeats) / totalBeats;
         if (u < 0) u += 1.0;
-        const float x = lane.getX() + (float) u * lane.getWidth();
+        const float x = laneA.getX() + (float) u * laneA.getWidth();
         g.setColour (Pal::level);
-        g.fillRect (x, lane.getY() - 2.0f, 1.5f, lane.getHeight() + 4.0f);
+        g.fillRect (x, laneA.getY() - 2.0f, 1.5f, laneA.getHeight() + 4.0f);
     }
 }
 
@@ -724,6 +996,259 @@ void DragOutTile::mouseDrag (const juce::MouseEvent& e)
     juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this, [this] { dragging = false; repaint(); });
 }
 
+// ── Style screen + browser ────────────────────────────────────────────────────
+void StyleScreen::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat();
+    drawScreen (g, r);
+    if (hover) { g.setColour (Pal::accent.withAlpha (0.5f)); g.drawRoundedRectangle (r.reduced (1.5f), 5.0f, 1.0f); }
+    const int st = juce::jlimit (0, ac::numStyles - 1, (int) proc.apvts.getRawParameterValue ("style")->load());
+    auto in = r.reduced (14.0f, 6.0f);
+    auto arrow = in.removeFromRight (86.0f);
+    g.setFont (Fonts::led (19.0f, 0.06f));
+    glowText (g, ac::styleName (st), in.removeFromTop (in.getHeight() * 0.58f), juce::Justification::bottomLeft, Pal::accent);
+    g.setFont (Fonts::led (10.5f, 0.1f));
+    glowText (g, juce::String (ac::categoryName (ac::categoryOf (st))) + "  /  " + ac::styleNote (st), in, juce::Justification::centredLeft, Pal::accent.withAlpha (0.6f));
+    g.setFont (Fonts::led (11.0f, 0.08f));
+    glowText (g, juce::String (ac::numStyles) + " STYLES", arrow.withTrimmedRight (16.0f), juce::Justification::centredRight, Pal::accent.withAlpha (hover ? 1.0f : 0.7f));
+    juce::Path tri;
+    const float cx = arrow.getRight() - 5.0f, cy = arrow.getCentreY();
+    tri.addTriangle (cx - 5.0f, cy - 3.0f, cx + 5.0f, cy - 3.0f, cx, cy + 3.0f);
+    g.setColour (Pal::accent.withAlpha (hover ? 1.0f : 0.7f));
+    g.fillPath (tri);
+}
+
+juce::Rectangle<float> StyleBrowser::closeRect() const
+{
+    return { (float) getWidth() - 106.0f, 10.0f, 90.0f, 22.0f };
+}
+
+juce::Rectangle<float> StyleBrowser::itemRect (int style) const
+{
+    const float pad = 16.0f, gap = 12.0f, top = 40.0f, rowH = 34.0f;
+    const float colW = ((float) getWidth() - 2 * pad - gap * (ac::numCategories - 1)) / ac::numCategories;
+    const int c = ac::categoryOf (style);
+    int row = 0;
+    for (int s = 0; s < style; ++s) if (ac::categoryOf (s) == c) ++row;
+    return { pad + c * (colW + gap), top + 20.0f + row * (rowH + 4.0f), colW, rowH };
+}
+
+int StyleBrowser::itemAt (juce::Point<float> p) const
+{
+    if (closeRect().contains (p)) return -1;
+    for (int s = 0; s < ac::numStyles; ++s) if (itemRect (s).contains (p)) return s;
+    return -2;
+}
+
+void StyleBrowser::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat();
+    g.setColour (juce::Colours::black.withAlpha (0.55f));
+    g.fillRoundedRectangle (r.translated (0, 4.0f), 6.0f);
+    drawScreen (g, r);
+    g.setColour (Pal::accent.withAlpha (0.4f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 5.0f, 1.0f);
+    const int cur = juce::jlimit (0, ac::numStyles - 1, (int) proc.apvts.getRawParameterValue ("style")->load());
+    g.setFont (Fonts::led (13.0f, 0.14f));
+    glowText (g, "PICK A STYLE", { 16.0f, 12.0f, 300.0f, 18.0f }, juce::Justification::centredLeft, Pal::accent);
+    pill (g, closeRect(), "CLOSE", hover == -1);
+    // Column headings
+    for (int c = 0; c < ac::numCategories; ++c)
+    {
+        int first = 0;
+        while (ac::categoryOf (first) != c) ++first;
+        const auto ir = itemRect (first);
+        g.setFont (Fonts::silkBold (13.0f, 0.22f));
+        g.setColour (Pal::silkMid);
+        g.drawText (ac::categoryName (c), juce::Rectangle<float> (ir.getX() + 2.0f, 40.0f, ir.getWidth(), 16.0f), juce::Justification::centredLeft);
+        g.setFont (Fonts::silkMed (11.0f, 0.1f));
+        g.setColour (Pal::silkLo);
+    }
+    for (int s = 0; s < ac::numStyles; ++s)
+    {
+        const auto ir = itemRect (s);
+        const bool on = s == cur, hot = s == hover;
+        g.setColour (Pal::accent.withAlpha (on ? 0.22f : (hot ? 0.12f : 0.05f)));
+        g.fillRoundedRectangle (ir, 4.0f);
+        g.setColour (Pal::accent.withAlpha (on ? 0.9f : (hot ? 0.6f : 0.18f)));
+        g.drawRoundedRectangle (ir.reduced (0.5f), 4.0f, 1.0f);
+        auto t = ir.reduced (10.0f, 3.0f);
+        g.setFont (Fonts::led (13.5f, 0.06f));
+        glowText (g, ac::styleName (s), t.removeFromTop (t.getHeight() * 0.55f), juce::Justification::bottomLeft, on || hot ? Pal::accent : Pal::accent.withAlpha (0.85f));
+        g.setFont (Fonts::led (9.5f, 0.08f));
+        g.setColour (Pal::accent.withAlpha (0.55f));
+        g.drawText (ac::styleNote (s), t, juce::Justification::centredLeft, false);
+    }
+}
+
+void StyleBrowser::mouseMove (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h != hover) { hover = h; repaint(); }
+    setMouseCursor (h >= -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+}
+
+void StyleBrowser::mouseDown (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h >= 0) { if (onPick) onPick (h); }
+    else if (h == -1) { if (onClose) onClose(); }
+}
+
+// ── Chop panel (one chop's settings) ──────────────────────────────────────────
+static const int lengthTicks[] = { 6, 12, 18, 24, 36, 48, 72, 96 };
+static const char* lengthNames[] = { "1/32", "1/16", "3/32", "1/8", "3/16", "1/4", "3/8", "1/2" };
+static constexpr int numLengths = 8;
+
+int ChopPanel::lengthIndexFor (int ticks)
+{
+    int best = 0;
+    for (int i = 1; i < numLengths; ++i) if (std::abs (lengthTicks[i] - ticks) < std::abs (lengthTicks[best] - ticks)) best = i;
+    return best;
+}
+
+ChopPanel::Knob& ChopPanel::addKnob (const juce::String& label, double lo, double hi, int steps)
+{
+    auto* k = knobs.add (new Knob());
+    k->label = label;
+    auto& s = k->slider;
+    s.setSliderStyle (juce::Slider::RotaryVerticalDrag);
+    s.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    s.setRotaryParameters (dialStart, dialEnd, true);
+    s.setRange (lo, hi, 1.0);
+    s.setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+    if (steps > 1) s.getProperties().set ("steps", steps);
+    s.onDragStart = [this] { newGesture = true; };
+    s.onDragEnd = [this] { newGesture = true; };
+    addAndMakeVisible (s);
+    return *k;
+}
+
+ChopPanel::ChopPanel (AutoChopAudioProcessor& p, ChopDisplay& d) : proc (p), display (d)
+{
+    auto& kSlice = addKnob ("SLICE", 1, 2, 0);
+    auto& kPitch = addKnob ("PITCH", -24, 24, 5);
+    auto& kPan   = addKnob ("PAN", -100, 100, 3);
+    auto& kVol   = addKnob ("VOLUME", 0, 100, 0);
+    auto& kLen   = addKnob ("LENGTH", 0, numLengths - 1, numLengths);
+    kPitch.slider.setDoubleClickReturnValue (true, 0.0);
+    kPan.slider.setDoubleClickReturnValue (true, 0.0);
+    kVol.slider.setDoubleClickReturnValue (true, 100.0);
+    kSlice.slider.onValueChange = [this, &kSlice] { const int v = (int) kSlice.slider.getValue() - 1; edit ([v] (ac::Event& e) { e.slice = v; }); proc.audition (v); };
+    kPitch.slider.onValueChange = [this, &kPitch] { const int v = (int) kPitch.slider.getValue(); edit ([v] (ac::Event& e) { e.semis = v; }); };
+    kPan.slider.onValueChange   = [this, &kPan]   { const int v = (int) kPan.slider.getValue(); edit ([v] (ac::Event& e) { e.pan = v; }); };
+    kVol.slider.onValueChange   = [this, &kVol]   { const int v = (int) kVol.slider.getValue(); edit ([v] (ac::Event& e) { e.level = v; }); };
+    kLen.slider.onValueChange   = [this, &kLen]   { const int v = lengthTicks[(int) kLen.slider.getValue()]; edit ([v] (ac::Event& e) { e.len = v; }); };
+
+    reverseButton.setClickingTogglesState (false);
+    reverseButton.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { e.reverse = ! e.reverse; }); };
+    removeButton.onClick = [this]
+    {
+        const int i = eventIndex();
+        if (i < 0) return;
+        proc.removeChops (proc.getSnapshot()->pattern.events[(size_t) i].tick / ac::ticksPerStep);
+        display.selectedTick = -1;
+        if (onClose) onClose();
+    };
+    backButton.getProperties().set ("lit", true);
+    backButton.onClick = [this] { if (onClose) onClose(); };
+    for (int r = 0; r < ac::numRolls; ++r)
+    {
+        auto* b = repeatKeys.add (new juce::TextButton (ac::rollName (r)));
+        b->onClick = [this, r] { newGesture = true; edit ([r] (ac::Event& e) { e.roll = r; }); };
+        addAndMakeVisible (b);
+    }
+    for (auto* c : { &reverseButton, &removeButton, &backButton }) addAndMakeVisible (c);
+    reverseButton.setTooltip ("Play this chop backwards");
+    removeButton.setTooltip ("Take this chop out of the pattern");
+}
+
+int ChopPanel::eventIndex() const
+{
+    const auto s = proc.getSnapshot();
+    if (s == nullptr || display.selectedTick < 0) return -1;
+    for (size_t k = 0; k < s->pattern.events.size(); ++k) if (s->pattern.events[k].tick == display.selectedTick) return (int) k;
+    return -1;
+}
+
+void ChopPanel::edit (const std::function<void (ac::Event&)>& change)
+{
+    if (refreshing) return;
+    const int i = eventIndex();
+    if (i < 0) return;
+    proc.editChop (i, change, newGesture);
+    newGesture = ! knobs[0]->slider.isMouseButtonDown() && ! knobs[1]->slider.isMouseButtonDown() && ! knobs[2]->slider.isMouseButtonDown()
+                 && ! knobs[3]->slider.isMouseButtonDown() && ! knobs[4]->slider.isMouseButtonDown();
+    refresh();
+}
+
+void ChopPanel::refresh()
+{
+    const int i = eventIndex();
+    if (i < 0) { if (isVisible() && onClose) onClose(); return; }
+    const auto s = proc.getSnapshot();
+    const auto& e = s->pattern.events[(size_t) i];
+    const juce::ScopedValueSetter<bool> rs (refreshing, true);
+    knobs[0]->slider.setRange (1.0, juce::jmax (2.0, (double) s->slices.size()), 1.0);
+    knobs[0]->slider.setValue (e.slice + 1, juce::dontSendNotification);
+    knobs[1]->slider.setValue (e.semis, juce::dontSendNotification);
+    knobs[2]->slider.setValue (e.pan, juce::dontSendNotification);
+    knobs[3]->slider.setValue (e.level, juce::dontSendNotification);
+    const int li = lengthIndexFor (e.len);
+    knobs[4]->slider.setValue (li, juce::dontSendNotification);
+    knobs[0]->value = juce::String (e.slice + 1) + " OF " + juce::String ((int) s->slices.size());
+    knobs[1]->value = e.semis == 0 ? juce::String ("0 ST") : (e.semis > 0 ? "+" : "") + juce::String (e.semis) + " ST";
+    knobs[2]->value = e.pan == 0 ? juce::String ("CENTRE") : (e.pan < 0 ? "L " + juce::String (-e.pan) : "R " + juce::String (e.pan));
+    knobs[3]->value = juce::String (e.level) + " %";
+    knobs[4]->value = lengthNames[li];
+    reverseButton.setToggleState (e.reverse, juce::dontSendNotification);
+    for (int r = 0; r < repeatKeys.size(); ++r) repeatKeys[r]->setToggleState (r == e.roll, juce::dontSendNotification);
+    const int step = e.tick / ac::ticksPerStep;
+    title = "CHOP " + juce::String (i + 1);
+    sub = "BAR " + juce::String (step / 16 + 1) + "  STEP " + juce::String (step % 16 + 1) + "   (DOUBLE-CLICK ANOTHER CHOP TO SWITCH)";
+    repaint();
+}
+
+void ChopPanel::resized()
+{
+    const int D = 64, cy = 68, cell = 96;
+    for (int i = 0; i < knobs.size(); ++i) knobs[i]->slider.setBounds (cell * i + (cell - D) / 2, cy - D / 2, D, D);
+    backButton.setBounds (getWidth() - 96, 0, 96, 30);
+    const int x = cell * knobs.size() + 8, w = getWidth() - x;
+    reverseButton.setBounds (x, 34, w / 2 - 3, 40);
+    removeButton.setBounds (x + w / 2 + 3, 34, w - w / 2 - 3, 40);
+    const int kw = (w - 3 * 4) / ac::numRolls;
+    for (int r = 0; r < repeatKeys.size(); ++r) repeatKeys[r]->setBounds (x + r * (kw + 4), 104, r == ac::numRolls - 1 ? w - r * (kw + 4) : kw, 36);
+}
+
+void ChopPanel::paint (juce::Graphics& g)
+{
+    auto r = juce::Rectangle<float> (0, 0, (float) getWidth(), 20.0f);
+    g.setColour (Pal::accent.withAlpha (0.3f)); g.fillEllipse (r.getX() - 2.5f, r.getCentreY() - 6.0f, 12.0f, 12.0f);
+    g.setColour (Pal::accent); g.fillEllipse (r.getX() + 1.0f, r.getCentreY() - 3.5f, 7.0f, 7.0f);
+    g.setFont (Fonts::silkBold (16.0f, 0.22f));
+    g.setColour (Pal::silk);
+    g.drawText (title, r.withTrimmedLeft (17.0f), juce::Justification::centredLeft);
+    g.setFont (Fonts::silkMed (11.0f, 0.1f));
+    g.setColour (Pal::silkLo);
+    g.drawText (sub, r.withTrimmedLeft (17.0f + textWidth (Fonts::silkBold (16.0f, 0.22f), title) + 14.0f).withTrimmedRight (104.0f), juce::Justification::centredLeft);
+    for (auto* k : knobs)
+    {
+        const auto sb = k->slider.getBounds();
+        auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 48.0f, (float) sb.getBottom() + 12.0f, 96.0f, 16.0f);
+        g.setFont (Fonts::silkSemi (13.0f, 0.16f));
+        g.setColour (Pal::silk);
+        g.drawText (k->label, cell, juce::Justification::centred);
+        g.setFont (Fonts::led (13.0f, 0.04f));
+        g.setColour (Pal::accent);
+        g.drawText (k->value, cell.translated (0, 17.0f), juce::Justification::centred);
+    }
+    g.setFont (Fonts::silkSemi (12.0f, 0.16f));
+    g.setColour (Pal::silkMid);
+    const auto rk = repeatKeys[0]->getBounds();
+    g.drawText ("REPEAT", rk.getX(), rk.getY() - 20, 200, 16, juce::Justification::centredLeft);
+}
+
 // ── Editor ────────────────────────────────────────────────────────────────────
 static juce::RangedAudioParameter& P (AutoChopAudioProcessor& p, const char* id) { return *p.apvts.getParameter (id); }
 
@@ -731,20 +1256,40 @@ static constexpr int W = 1000, H = 620, padX = 44;
 
 AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
-      styleKeys (P (p, "style"), { "DEEP HOUSE", "STUTTER HOUSE", "UK GARAGE", "FUTURE POP", "AMBIENT" }),
       barKeys (P (p, "bars"), { "1", "2", "4" }),
       syncKeys (P (p, "sync"), { "STRETCH", "VARI", "OFF" }),
-      display (p), dragTile (p), proPanel (p)
+      display (p), styleScreen (p), browser (p), chopPanel (p, display), dragTile (p), proPanel (p)
 {
     laf.reset (new HardwareLookAndFeel());
     setLookAndFeel (laf.get());
 
-    barKeys.gap = 6; syncKeys.gap = 6; styleKeys.gap = 8;
-    for (auto* c : std::initializer_list<juce::Component*> { &styleKeys, &barKeys, &syncKeys, &loadButton, &chopButton, &saveButton,
-                                                             &bpmDown, &bpmUp, &display, &dragTile, &licenceButton })
+    barKeys.gap = 6; syncKeys.gap = 6;
+    for (auto* c : std::initializer_list<juce::Component*> { &prevStyle, &styleScreen, &nextStyle, &barKeys, &syncKeys, &loadButton, &chopButton, &saveButton,
+                                                             &bpmDown, &bpmUp, &display, &dragTile, &licenceButton, &moveShapeButton })
         addAndMakeVisible (c);
+    addChildComponent (chopPanel);
+    addChildComponent (browser);
 
-    styleKeys.onPick = [this] (int s) { pickStyle (s); };
+    prevStyle.setTooltip ("Previous style");
+    nextStyle.setTooltip ("Next style");
+    prevStyle.onClick = [this] { stepStyle (-1); };
+    nextStyle.onClick = [this] { stepStyle (1); };
+    styleScreen.onClick = [this] { showBrowser (! browser.isVisible()); };
+    browser.onPick = [this] (int st)
+    {
+        auto* prm = proc.apvts.getParameter ("style");
+        prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) st)); prm->endChangeGesture();
+        pickStyle (st);
+        showBrowser (false);
+    };
+    browser.onClose = [this] { showBrowser (false); };
+    display.onOpenChop = [this] { openChop(); };
+    display.onCloseChop = [this] { closeChop(); };
+    display.onMessage = [this] (const juce::String& m, bool err) { flash (m, err); };
+    chopPanel.onClose = [this] { closeChop(); };
+    moveShapeButton.getProperties().set ("pill", true);
+    moveShapeButton.setTooltip ("How MOVE shapes the repeats");
+    moveShapeButton.onClick = [this] { showMoveMenu(); };
     barKeys.onPick = [this] (int) { proc.regenerateIfNeeded(); };
 
     chopButton.getProperties().set ("lit", true);
@@ -781,6 +1326,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("gate", "GATE");
     addKnob ("space", "SPACE");
     addKnob ("mix", "MIX");
+    addKnob ("move", "MOVE").slider.setTooltip ("Stutter movement: pans and fades the repeats (shape above)");
 
     addChildComponent (proPanel);   // last, so it sits on top
     setSize (W, H);
@@ -823,16 +1369,21 @@ void AutoChopAudioProcessorEditor::resized()
     loadButton.setBounds (W - padX - 130, 36, 130, 54);
 
     display.setBounds (padX, 122, W - 2 * padX, 214);
+    browser.setBounds (padX, 122, W - 2 * padX, 304);
 
     secStyle = { padX, 352, W - 2 * padX, 80 };
-    styleKeys.setBounds (padX + 80, 360, 524, 50);
+    prevStyle.setBounds (padX + 80, 360, 44, 50);
+    styleScreen.setBounds (padX + 130, 362, 404, 46);
+    nextStyle.setBounds (padX + 540, 360, 44, 50);
     barKeys.setBounds (668, 360, 128, 50);
     chopButton.setBounds (812, 360, W - padX - 812, 50);
 
     secSound = { padX, 452, 672, 160 };
-    const int D = 64, cy = 520, cell = 112;
+    chopPanel.setBounds (secSound);
+    const int D = 64, cy = 520, cell = 96;
     int i = 0;
     for (auto* k : knobs) k->slider.setBounds (secSound.getX() + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
+    moveShapeButton.setBounds (secSound.getRight() - 4 - 112, 453, 112, 18);
 
     secSync = { 730, 452, W - padX - 730, 64 };
     syncKeys.setBounds (730, 474, W - padX - 730, 42);
@@ -885,14 +1436,12 @@ void AutoChopAudioProcessorEditor::renderBackground()
     g.setColour (juce::Colours::white.withAlpha (0.10f));
     g.fillRect (716.0f, 452.0f, 1.0f, 150.0f);
 
-    // Notes under the style keys, BARS under the bar keys.
+    // Notes under the style screen, BARS under the bar keys.
     g.setFont (Fonts::silkMed (11.0f, 0.1f));
     g.setColour (Pal::silkLo);
     {
-        const auto kb = styleKeys.getBounds();
-        const int kw = (kb.getWidth() - 4 * styleKeys.gap) / 5;
-        for (int i = 0; i < 5; ++i)
-            g.drawText (ac::styleNote (i), kb.getX() + i * (kw + styleKeys.gap) - 4, kb.getBottom() + 4, kw + 8, 14, juce::Justification::centred);
+        const auto kb = styleScreen.getBounds();
+        g.drawText ("CLICK THE SCREEN FOR ALL " + juce::String (ac::numStyles) + " STYLES", kb.getX(), kb.getBottom() + 6, kb.getWidth(), 14, juce::Justification::centred);
         const auto bb = barKeys.getBounds();
         g.drawText ("BARS", bb.getX(), bb.getBottom() + 4, bb.getWidth(), 14, juce::Justification::centred);
         const auto cb = chopButton.getBounds();
@@ -917,8 +1466,8 @@ void AutoChopAudioProcessorEditor::updateLicence()
 
 void AutoChopAudioProcessorEditor::pickStyle (int s)
 {
-    // A style key also sets SWING and SPACE to suit it (the dials stay free to move after).
-    for (auto [id, v] : { std::pair<const char*, float> { "swing", ac::styleSwing (s) }, { "space", ac::styleSpace (s) } })
+    // A style also sets SWING, SPACE and MOVE to suit it (the dials stay free to move after).
+    for (auto [id, v] : { std::pair<const char*, float> { "swing", ac::styleSwing (s) }, { "space", ac::styleSpace (s) }, { "move", ac::styleMove (s) } })
     {
         auto* prm = proc.apvts.getParameter (id);
         prm->beginChangeGesture();
@@ -926,6 +1475,51 @@ void AutoChopAudioProcessorEditor::pickStyle (int s)
         prm->endChangeGesture();
     }
     proc.regenerateIfNeeded();
+}
+
+void AutoChopAudioProcessorEditor::stepStyle (int delta)
+{
+    const int cur = juce::jlimit (0, ac::numStyles - 1, (int) proc.apvts.getRawParameterValue ("style")->load());
+    const int next = ac::styleAtBrowseIndex ((ac::browseIndexOf (cur) + delta + ac::numStyles) % ac::numStyles);
+    auto* prm = proc.apvts.getParameter ("style");
+    prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) next)); prm->endChangeGesture();
+    pickStyle (next);
+}
+
+void AutoChopAudioProcessorEditor::openChop()
+{
+    if (chopPanel.eventIndex() < 0) return;
+    for (auto* k : knobs) k->slider.setVisible (false);
+    moveShapeButton.setVisible (false);
+    chopPanel.setVisible (true);
+    chopPanel.refresh();
+    repaint (secSound);
+}
+
+void AutoChopAudioProcessorEditor::closeChop()
+{
+    if (! chopPanel.isVisible()) return;
+    chopPanel.setVisible (false);
+    for (auto* k : knobs) k->slider.setVisible (true);
+    moveShapeButton.setVisible (true);
+    repaint (secSound);
+}
+
+void AutoChopAudioProcessorEditor::showMoveMenu()
+{
+    juce::PopupMenu m;
+    m.addSectionHeader ("MOVE SHAPE (HOW THE REPEATS MOVE)");
+    const int cur = (int) proc.apvts.getRawParameterValue ("moveShape")->load();
+    for (int i = 0; i < ac::numMoveShapes; ++i)
+        m.addItem (i + 1, juce::String (ac::moveShapeName (i)) + "  -  " + ac::moveShapeNote (i), true, i == cur);
+    juce::Component::SafePointer<AutoChopAudioProcessorEditor> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&moveShapeButton), [safe] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        auto* prm = safe->proc.apvts.getParameter ("moveShape");
+        prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (r - 1))); prm->endChangeGesture();
+        safe->timerCallback();
+    });
 }
 
 void AutoChopAudioProcessorEditor::flash (const juce::String& text, bool error)
@@ -996,6 +1590,8 @@ void AutoChopAudioProcessorEditor::filesDropped (const juce::StringArray& files,
 
 void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
+    // Clicking empty panel space: close the chop controls / style browser.
+    if (! e.mods.isPopupMenu() && ! ledArea.contains (e.getPosition())) { closeChop(); showBrowser (false); }
     if (! e.mods.isPopupMenu() || ! ledArea.contains (e.getPosition())) return;
     auto s = proc.getSnapshot();
     if (! s->hasAudio()) return;
@@ -1046,6 +1642,11 @@ void AutoChopAudioProcessorEditor::timerCallback()
     knob ("space")->value = juce::String (juce::roundToInt (v ("space"))) + " %";
     const int mix = juce::roundToInt (v ("mix"));
     knob ("mix")->value = mix >= 100 ? juce::String ("CHOPS") : (mix <= 0 ? juce::String ("LOOP") : juce::String (mix) + " % CHOPS");
+    const int mv = juce::roundToInt (v ("move"));
+    knob ("move")->value = mv <= 0 ? juce::String ("OFF") : juce::String (mv) + " %";
+    const auto shapeText = "SHAPE: " + juce::String (ac::moveShapeName ((int) v ("moveShape")));
+    if (moveShapeButton.getButtonText() != shapeText) moveShapeButton.setButtonText (shapeText);
+    if (chopPanel.isVisible()) chopPanel.refresh();
 
     const auto s = proc.getSnapshot();
     const bool has = s->hasAudio();
@@ -1068,6 +1669,8 @@ void AutoChopAudioProcessorEditor::timerCallback()
     if (flashTicks > 0) { --flashTicks; ledText = flashText; }
 
     display.repaint();
+    styleScreen.repaint();
+    if (browser.isVisible()) browser.repaint();
     dragTile.repaint();
     repaint (ledArea.expanded (12));
     repaint (secSound);
@@ -1121,15 +1724,16 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
     };
     const bool on = proc.unlocked.load();
     title ({ padX, 375, 80, 20 }, "STYLE", on);
-    title (secSound, "SOUND", on);
+    if (! chopPanel.isVisible()) title (secSound, "SOUND", on);
     title (secSync, "TEMPO SYNC", on);
     title (secExport, "EXPORT", on);
 
     // ── Dial labels + values ──
     for (auto* k : knobs)
     {
+        if (! k->slider.isVisible()) continue;
         const auto sb = k->slider.getBounds();
-        auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 56.0f, (float) sb.getBottom() + 12.0f, 112.0f, 16.0f);
+        auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 48.0f, (float) sb.getBottom() + 12.0f, 96.0f, 16.0f);
         g.setFont (Fonts::silkSemi (13.0f, 0.16f));
         g.setColour (Pal::silk);
         g.drawText (k->label, cell, juce::Justification::centred);

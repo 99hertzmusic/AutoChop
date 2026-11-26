@@ -72,9 +72,15 @@ struct Event
     int semis = 0;
     bool reverse = false;
     int level = 100;                    // percent
+    int pan = 0;                        // -100 (left) .. +100 (right); 0 = centre, MOVE pans the repeats
+    int roll = rollOff;                 // per-chop REPEAT: re-trigger at this rate for the chop's length
+    int offset = 0;                     // ticks into the slice to start from (a gated vowel keeps moving on)
+    // Derived (annotateRepeats, never saved): position in a run of the same chop played back to back.
+    int rep = 0, run = 1;
     bool operator== (const Event& o) const
     {
-        return tick == o.tick && len == o.len && slice == o.slice && semis == o.semis && reverse == o.reverse && level == o.level;
+        return tick == o.tick && len == o.len && slice == o.slice && semis == o.semis && reverse == o.reverse && level == o.level
+            && pan == o.pan && roll == o.roll && offset == o.offset;
     }
 };
 
@@ -83,17 +89,46 @@ struct Pattern
     int style = deepHouse, bars = 2;
     uint32_t seed = 0;
     int numSlices = 0;            // slice count it was made for
+    bool edited = false;          // changed by hand (a bars change then repeats / trims it instead of re-rolling)
     std::vector<Event> events;    // sorted by tick, one event per tick
     int lengthTicks() const { return bars * ticksPerBar; }
     bool operator== (const Pattern& o) const
     {
-        return style == o.style && bars == o.bars && seed == o.seed && numSlices == o.numSlices && events == o.events;
+        return style == o.style && bars == o.bars && seed == o.seed && numSlices == o.numSlices && edited == o.edited && events == o.events;
     }
     juce::String toString() const;
     static Pattern fromString (const juce::String&);
 };
 
 Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed);
+
+// Marks runs: the same slice (same direction) played again within one 16th of the last hit is a repeat.
+void annotateRepeats (Pattern& p);
+
+// Sorted by tick, one event per tick, every event inside the loop and on a valid slice. Re-annotates.
+void tidyPattern (Pattern& p, int numSlices);
+
+// A hand-edited pattern changing length: 1 -> 2 -> 4 bars repeats it, shorter trims it.
+Pattern resizePattern (const Pattern& p, int bars);
+
+// ── Manual editing (pure: the processor wraps these with undo + publish) ──────
+void measureSlice (const juce::AudioBuffer<float>& audio, Slice& s);                      // rms + peak
+// Exactly n slices (clamped to what fits): starts from the detected slices, then merges the shortest
+// pair or splits the longest slice at its quietest point near the middle.
+std::vector<Slice> resliceTo (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int n);
+// Move slice i's start marker (the slice before follows when they touch). Returns false if nothing moved.
+bool moveSliceStart (std::vector<Slice>& slices, const juce::AudioBuffer<float>& audio, double sr, int i, int newStart);
+// New marker at `sample`: splits the slice under it (or starts a new slice in a gap). Events keep playing the
+// same audio: indices after the split move up by one. Returns the new slice's index or -1.
+int addSliceMarker (std::vector<Slice>& slices, Pattern& p, const juce::AudioBuffer<float>& audio, double sr, int sample);
+// Remove slice i's marker: it joins the slice before (the first one joins the next). Events follow.
+bool removeSliceMarker (std::vector<Slice>& slices, Pattern& p, const juce::AudioBuffer<float>& audio, int i);
+// Pattern lane: add a chop on a 16th step (plays `slice` until the next chop, max one beat) / remove
+// every chop that starts inside that step / move one chop to another step. All return false if nothing changed.
+bool addChopAtStep (Pattern& p, int step, int slice);
+bool removeChopsAtStep (Pattern& p, int step);
+bool moveChopToStep (Pattern& p, int eventIndex, int step);
+int  eventAtStep (const Pattern& p, int step);   // first event starting inside the step, or -1
 
 // Swing: warps a tick position inside each 8th-note pair (MPC style, 50 = straight, 66.7 = triplet).
 double tickToBeats (double tick, float swingPercent);

@@ -48,19 +48,106 @@ private:
                      activateButton { "ACTIVATE THIS COMPUTER" }, moveButton { "MOVE TO ANOTHER COMPUTER" };
 };
 
-// The hero screen: waveform with slice markers, the pattern lane under it, and the playhead.
+// The hero screen: waveform with slice lines, the pattern lane under it, and the playhead.
+// It is also where you take over by hand (all optional, AUTO stays the default flow):
+//   waveform: click a slice to hear it (and pick it for new chops), drag a line to move it,
+//             double-click to add a line, double-click a line (or right-click it) to remove it
+//   lane:     click an empty step to add a chop, drag a chop to move it, double-click a chop to
+//             open its controls, right-click a chop to remove it
+//   header:   - / + slice count, UNDO
 class ChopDisplay : public juce::Component
 {
 public:
-    explicit ChopDisplay (AutoChopAudioProcessor& p) : proc (p) {}
+    explicit ChopDisplay (AutoChopAudioProcessor& p) : proc (p) { setWantsKeyboardFocus (true); }
     void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
     bool dragHover = false;
+    int selectedTick = -1;      // the chop picked in the lane (-1 none)
+    int brushSlice = -1;        // slice new chops play (-1 = the pattern's main slice)
+    std::function<void()> onOpenChop, onCloseChop;
+    std::function<void (const juce::String&, bool)> onMessage;
+    int brush() const;
+    void selectEvent (int eventIndex);
 private:
+    enum Zone { none, wave, marker, lane, chop, pillMinus, pillPlus, pillUndo };
+    struct Hit { Zone zone = none; int index = -1; int step = -1; };
+    Hit hitTest (juce::Point<float>) const;
+    int sampleAt (float x) const;
     void buildPeaks (const ac::Snapshot& s, int width);
     AutoChopAudioProcessor& proc;
     const void* peaksFor = nullptr;
     int peaksWidth = 0, peaksFrom = 0;
     std::vector<float> pMin, pMax;
+    // Geometry from the last paint (mouse handling uses it).
+    juce::Rectangle<float> waveR, laneR, minusR, plusR, undoR;
+    int viewFrom = 0, viewLen = 1, laneSteps = 32;
+    std::vector<float> markerX;
+    Hit hover, press;
+    bool dragStarted = false;
+};
+
+// The style name screen in the STYLE row: click it to browse all styles.
+class StyleScreen : public juce::Component
+{
+public:
+    explicit StyleScreen (AutoChopAudioProcessor& p) : proc (p) { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override { if (onClick) onClick(); }
+    void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { hover = false; repaint(); }
+    std::function<void()> onClick;
+private:
+    AutoChopAudioProcessor& proc;
+    bool hover = false;
+};
+
+// All styles in four columns (HOUSE / GARAGE / CLUB / MELODIC). Click one to use it.
+class StyleBrowser : public juce::Component
+{
+public:
+    explicit StyleBrowser (AutoChopAudioProcessor& p) : proc (p) {}
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover = -2; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    std::function<void (int style)> onPick;
+    std::function<void()> onClose;
+private:
+    juce::Rectangle<float> itemRect (int style) const;
+    juce::Rectangle<float> closeRect() const;
+    int itemAt (juce::Point<float>) const;   // style, -1 close, -2 nothing
+    AutoChopAudioProcessor& proc;
+    int hover = -2;
+};
+
+// One chop's own settings. Double-click a chop: these replace the SOUND dials until BACK.
+class ChopPanel : public juce::Component
+{
+public:
+    ChopPanel (AutoChopAudioProcessor& p, ChopDisplay& d);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void refresh();              // follow the selected chop (closes if it's gone)
+    std::function<void()> onClose;
+    int eventIndex() const;
+    static int lengthIndexFor (int ticks);
+private:
+    struct Knob { juce::Slider slider; juce::String label, value; };
+    Knob& addKnob (const juce::String& label, double lo, double hi, int steps);
+    void edit (const std::function<void (ac::Event&)>& change);
+    AutoChopAudioProcessor& proc;
+    ChopDisplay& display;
+    juce::OwnedArray<Knob> knobs;   // slice, pitch, pan, volume, length
+    juce::TextButton reverseButton { "REVERSE" }, removeButton { "REMOVE" }, backButton { "BACK" };
+    juce::OwnedArray<juce::TextButton> repeatKeys;
+    bool newGesture = true, refreshing = false;
+    juce::String title, sub;
 };
 
 // Drag this into the DAW: renders the chopped loop to a WAV (audio only) and hands the file over.
@@ -98,6 +185,9 @@ public:
     void filesDropped (const juce::StringArray& files, int, int) override;
 
     void flash (const juce::String& text, bool error = false);
+    // Test hooks (UI snapshots).
+    void showBrowser (bool b) { browser.setVisible (b); if (b) browser.toFront (false); }
+    void openChopAt (int eventIndex) { display.selectEvent (eventIndex); openChop(); }
 
 private:
     struct Knob
@@ -118,10 +208,18 @@ private:
     AutoChopAudioProcessor& proc;
     std::unique_ptr<HardwareLookAndFeel> laf;
 
-    SegmentControl styleKeys, barKeys, syncKeys;
+    void stepStyle (int delta);
+    void openChop();
+    void closeChop();
+    void showMoveMenu();
+
+    SegmentControl barKeys, syncKeys;
     juce::TextButton loadButton { "LOAD" }, chopButton { "CHOP" }, saveButton { "SAVE WAV" },
-                     bpmDown { "-" }, bpmUp { "+" };
+                     bpmDown { "-" }, bpmUp { "+" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
     ChopDisplay display;
+    StyleScreen styleScreen;
+    StyleBrowser browser;
+    ChopPanel chopPanel;
     DragOutTile dragTile;
     juce::TextButton licenceButton;
     ProPanel proPanel;

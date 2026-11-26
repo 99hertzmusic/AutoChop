@@ -18,6 +18,8 @@ Third-party parts:
 - **TweetNaCl** (`Source/Licence/tweetnacl.c`, `tweetnacl.h`), public domain.
 - **Barlow Condensed** and **Share Tech Mono** fonts (`Resources/Fonts/`), SIL Open Font License 1.1. The licence texts are included next to the fonts (`OFL-*.txt`).
 
+Test vocals in `Test/vocals/` are our own, made with VocalMaker (Kokoro TTS, Apache-2.0 voices, sung with the WORLD vocoder).
+
 ## Building
 
 You need CMake 3.22 or newer. JUCE 8.0.13 is fetched automatically on the first configure (or put a JUCE checkout at `./JUCE` to use that instead).

@@ -34,6 +34,8 @@ AutoChopAudioProcessor::AutoChopAudioProcessor()
     pSpace = apvts.getRawParameterValue ("space");
     pMix   = apvts.getRawParameterValue ("mix");
     pSync  = apvts.getRawParameterValue ("sync");
+    pMove  = apvts.getRawParameterValue ("move");
+    pMoveShape = apvts.getRawParameterValue ("moveShape");
     apvts.addParameterListener ("style", this);
     apvts.addParameterListener ("bars", this);
 
@@ -61,10 +63,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     using namespace juce;
     AudioProcessorValueTreeState::ParameterLayout l;
     auto id = [] (const char* s) { return ParameterID { s, 1 }; };
+    auto id2 = [] (const char* s) { return ParameterID { s, 2 }; };   // added in 1.1
     auto pct = AudioParameterFloatAttributes().withLabel ("%");
 
-    l.add (std::make_unique<AudioParameterChoice> (id ("style"), "Style",
-               StringArray { "Deep House", "Stutter House", "UK Garage", "Future Pop", "Ambient" }, ac::deepHouse));
+    // Host-facing names, same order as ac::Style (1.1 appended the last eleven).
+    const StringArray styles { "Deep House", "Stutter House", "UK Garage", "Future Pop", "Ambient",
+                               "Stutter Dark", "Flutter Gate", "Speed Garage", "Bassline", "Future Garage", "Jersey Club",
+                               "Afro House", "Tech House", "Drum and Bass", "Trance Gate", "Trap" };
+    jassert (styles.size() == ac::numStyles);
+    l.add (std::make_unique<AudioParameterChoice> (id ("style"), "Style", styles, ac::deepHouse));
     l.add (std::make_unique<AudioParameterChoice> (id ("bars"), "Bars", StringArray { "1 Bar", "2 Bars", "4 Bars" }, ac::defaultBarsIdx));
     l.add (std::make_unique<AudioParameterFloat> (id ("pitch"), "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,
                AudioParameterFloatAttributes().withLabel ("st")
@@ -75,6 +82,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     l.add (std::make_unique<AudioParameterFloat> (id ("space"), "Space", NormalisableRange<float> (0.0f, 100.0f, 1.0f), ac::styleSpace (ac::deepHouse), pct));
     l.add (std::make_unique<AudioParameterFloat> (id ("mix"), "Mix", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 100.0f, pct));
     l.add (std::make_unique<AudioParameterChoice> (id ("sync"), "Tempo Sync", StringArray { "Stretch", "Varispeed", "Off" }, ac::syncStretch));
+    // 1.1 (appended): stutter movement.
+    l.add (std::make_unique<AudioParameterFloat> (id2 ("move"), "Move", NormalisableRange<float> (0.0f, 100.0f, 1.0f), ac::styleMove (ac::deepHouse), pct));
+    l.add (std::make_unique<AudioParameterChoice> (id2 ("moveShape"), "Move Shape",
+               StringArray { "Auto", "Fade Out", "Fade In", "Ping-Pong", "Gater" }, ac::moveAuto));
     return l;
 }
 
@@ -97,6 +108,7 @@ ac::EngineParams AutoChopAudioProcessor::readParams() const
     ac::EngineParams p;
     p.pitch = pPitch->load(); p.tone = pTone->load(); p.swing = pSwing->load(); p.gate = pGate->load();
     p.space = pSpace->load(); p.mix = pMix->load(); p.sync = juce::jlimit (0, ac::numSync - 1, (int) pSync->load());
+    p.move = pMove->load(); p.moveShape = juce::jlimit (0, ac::numMoveShapes - 1, (int) pMoveShape->load());
     return p;
 }
 
@@ -150,6 +162,7 @@ void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
     if (! ac::gate::audioAllowed (unlocked.load()))
     {
+        auditionReq.store (-1);
         uiEvent.store (-1); uiPeak.store (0.0f);
         return;   // no trial / key: silence
     }
@@ -164,6 +177,8 @@ void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         stretchRequest.store (bpm);
         worker->notify();
     }
+
+    if (const int a = auditionReq.exchange (-1); a >= 0) engine.audition (s, p, a, bpm);
 
     if (buffer.getNumChannels() >= 2)
         engine.process (s, p, buffer.getWritePointer (0), buffer.getWritePointer (1), n, ppq, bpm, playing);
@@ -277,6 +292,7 @@ bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, doub
     s->name = name; s->path = path;
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     s->pattern = ac::generatePattern (s->slices, rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd);
+    undoStack.clear();
     publish (s);
     return true;
 }
@@ -288,6 +304,7 @@ void AutoChopAudioProcessor::chopWithSeed (uint32_t seed)
     const juce::ScopedLock el (editLock);
     auto s = copyCurrent();
     if (! s->hasAudio()) return;
+    pushUndo (*s);
     s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed);
     publish (s);
 }
@@ -301,8 +318,140 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
     const int bars = ac::barsFor ((int) pBars->load());
     if (c->pattern.style == style && c->pattern.bars == bars && c->pattern.numSlices == (int) c->slices.size()) return;
     auto s = copyCurrent();
-    s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed);
+    if (c->pattern.edited && c->pattern.style == style && c->pattern.numSlices == (int) c->slices.size())
+        s->pattern = ac::resizePattern (c->pattern, bars);   // hand-made: keep it, just repeat / trim
+    else
+    {
+        if (c->pattern.edited) pushUndo (*c);                 // a new style replaces hand edits: UNDO brings them back
+        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed);
+    }
     publish (s);
+}
+
+// ── Manual editing ────────────────────────────────────────────────────────────
+void AutoChopAudioProcessor::pushUndo (const ac::Snapshot& s)
+{
+    undoStack.push_back ({ s.slices, s.pattern });
+    if (undoStack.size() > 50) undoStack.erase (undoStack.begin());
+}
+
+bool AutoChopAudioProcessor::applyEdit (bool undoable, const std::function<bool (ac::Snapshot&)>& change)
+{
+    const juce::ScopedLock el (editLock);
+    auto c = getSnapshot();
+    if (c == nullptr || ! c->hasAudio()) return false;
+    auto s = copyCurrent();
+    if (! change (*s)) return false;
+    if (undoable) pushUndo (*c);
+    publish (s);
+    return true;
+}
+
+void AutoChopAudioProcessor::setChoice (const char* id, int index)
+{
+    auto* prm = apvts.getParameter (id);
+    if (juce::roundToInt (prm->convertFrom0to1 (prm->getValue())) == index) return;
+    prm->beginChangeGesture();
+    prm->setValueNotifyingHost (prm->convertTo0to1 ((float) index));
+    prm->endChangeGesture();
+}
+
+bool AutoChopAudioProcessor::moveMarker (int slice, int newStart, bool undoable)
+{
+    return applyEdit (undoable, [&] (ac::Snapshot& s) { return ac::moveSliceStart (s.slices, s.source->buf, s.source->rate, slice, newStart); });
+}
+
+int AutoChopAudioProcessor::addMarker (int sample)
+{
+    int idx = -1;
+    applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        idx = ac::addSliceMarker (s.slices, s.pattern, s.source->buf, s.source->rate, sample);
+        return idx >= 0;
+    });
+    return idx;
+}
+
+bool AutoChopAudioProcessor::removeMarker (int slice)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s) { return ac::removeSliceMarker (s.slices, s.pattern, s.source->buf, slice); });
+}
+
+bool AutoChopAudioProcessor::setSliceCount (int n)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        auto sl = ac::resliceTo (s.source->buf, s.source->rate, s.loopBpm, n);
+        if (sl.empty() || sl.size() == s.slices.size()) return false;
+        s.slices = std::move (sl);
+        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed);
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::resetSlices()
+{
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        auto sl = ac::sliceAudio (s.source->buf, s.source->rate, s.loopBpm);
+        if (sl.empty()) return false;
+        bool same = sl.size() == s.slices.size();
+        for (size_t i = 0; same && i < sl.size(); ++i) same = sl[i].start == s.slices[i].start && sl[i].end == s.slices[i].end;
+        if (same) return false;
+        s.slices = std::move (sl);
+        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed);
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::addChop (int step, int slice)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s) { return ac::addChopAtStep (s.pattern, step, juce::jlimit (0, (int) s.slices.size() - 1, slice)); });
+}
+
+bool AutoChopAudioProcessor::removeChops (int step)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s) { return ac::removeChopsAtStep (s.pattern, step); });
+}
+
+bool AutoChopAudioProcessor::moveChop (int eventIndex, int step, bool undoable)
+{
+    return applyEdit (undoable, [&] (ac::Snapshot& s) { return ac::moveChopToStep (s.pattern, eventIndex, step); });
+}
+
+bool AutoChopAudioProcessor::editChop (int eventIndex, const std::function<void (ac::Event&)>& change, bool undoable)
+{
+    return applyEdit (undoable, [&] (ac::Snapshot& s)
+    {
+        if (eventIndex < 0 || eventIndex >= (int) s.pattern.events.size()) return false;
+        const auto before = s.pattern.events[(size_t) eventIndex];
+        change (s.pattern.events[(size_t) eventIndex]);
+        if (s.pattern.events[(size_t) eventIndex] == before) return false;
+        s.pattern.edited = true;
+        ac::tidyPattern (s.pattern, (int) s.slices.size());
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::undo()
+{
+    ac::Pattern restored;
+    {
+        const juce::ScopedLock el (editLock);
+        if (undoStack.empty()) return false;
+        auto s = copyCurrent();
+        if (! s->hasAudio()) { undoStack.clear(); return false; }
+        auto step = undoStack.back();
+        undoStack.pop_back();
+        s->slices = step.slices;
+        s->pattern = step.pattern;
+        restored = s->pattern;
+        publish (s);
+    }
+    // Put STYLE / BARS back to what the restored pattern was made with (so nothing re-rolls it).
+    setChoice ("style", restored.style);
+    for (int i = 0; i < ac::numBarChoices; ++i) if (ac::barsFor (i) == restored.bars) setChoice ("bars", i);
+    return true;
 }
 
 void AutoChopAudioProcessor::setLoopBpm (double bpm)
@@ -530,6 +679,7 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     }
     {
         const juce::ScopedLock el (editLock);
+        undoStack.clear();
         publish (s);
     }
     apvts.replaceState (tree);

@@ -12,6 +12,7 @@ void ChopEngine::prepare (double sampleRate)
     sendL.assign (chunk, 0.0f); sendR.assign (chunk, 0.0f);
     reverb.setSampleRate (sr);
     smooth = (float) (1.0 - std::exp (-1.0 / (0.02 * sr)));   // 20 ms control smoothing
+    gaterSmooth = (float) (1.0 - std::exp (-1.0 / (0.0025 * sr)));   // gater edges: 2.5 ms, no clicks
     reset();
 }
 
@@ -40,9 +41,29 @@ float ChopEngine::read (const juce::AudioBuffer<float>& b, int ch, double pos)
     return ((c3 * t + c2) * t + c1) * t + x1;
 }
 
-void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, double bpm)
+void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, int sub, int nsub, double bpm)
 {
     const auto& e = s.pattern.events[(size_t) idx];
+    if (nsub > 1) startVoiceFor (s, p, e, sub, nsub, rollTicks (e.roll), bpm);
+    else          startVoiceFor (s, p, e, e.rep, e.run, e.len, bpm);
+    currentEvent = idx;
+}
+
+void ChopEngine::audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm)
+{
+    if (snap == nullptr || ! snap->hasAudio() || slice < 0 || slice >= (int) snap->slices.size()) return;
+    Event e;
+    e.slice = slice;
+    const auto& sl = snap->slices[(size_t) slice];
+    const double secs = sl.length() / juce::jmax (1.0, snap->source->rate);
+    e.len = juce::jlimit (3, 8 * ticksPerBeat, (int) std::ceil (secs * juce::jlimit (20.0, 400.0, bpm) / 60.0 * ticksPerBeat) + 1);
+    EngineParams q = p;
+    q.gate = 100.0f; q.move = 0.0f; q.pitch = p.pitch;
+    startVoiceFor (*snap, q, e, 0, 1, e.len, juce::jlimit (20.0, 400.0, bpm));
+}
+
+void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm)
+{
     const auto& sl = s.slices[(size_t) juce::jlimit (0, (int) s.slices.size() - 1, e.slice)];
     const bool useStretch = p.sync == syncStretch && s.stretched != nullptr && std::abs (s.stretchedBpm - bpm) < 0.05;
     AudioData* d = useStretch ? s.stretched.get() : s.source.get();
@@ -64,17 +85,56 @@ void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, 
     v->data = d;
     v->a = sl.start * f; v->b = juce::jmax (v->a + 2.0, sl.end * f);
     v->dir = e.reverse ? -1 : 1;
-    v->pos = e.reverse ? v->b - 1.0 : v->a;
     double rate = d->rate / sr;
     if (p.sync == syncVari) rate *= bpm / juce::jmax (1.0, s.loopBpm);
     rate *= std::pow (2.0, (e.semis + (double) p.pitch + p.transpose) / 12.0);
     v->rate = juce::jlimit (0.05, 16.0, rate);
-    const double beats = e.len / (double) ticksPerBeat * juce::jlimit (0.05, 1.0, p.gate / 100.0);
+    // OFFSET: start part-way into the slice (a gated vowel carries on). Wraps if the slice is shorter.
+    double off = 0.0;
+    if (e.offset > 0)
+    {
+        const double len = v->b - v->a;
+        off = e.offset / (double) ticksPerBeat * 60.0 / bpm * sr * v->rate;
+        off = std::fmod (off, juce::jmax (1.0, len * 0.85));
+    }
+    v->pos = e.reverse ? v->b - 1.0 - off : v->a + off;
+    const double beats = gateTicks / (double) ticksPerBeat * juce::jlimit (0.05, 1.0, p.gate / 100.0);
     v->gateLeft = juce::jmax ((juce::int64) 1, (juce::int64) std::llround (beats * 60.0 / bpm * sr));
     v->fadeInLen = juce::jmax (1, (int) (0.0015 * sr)); v->fadeIn = 0;
     v->level = e.level / 100.0f * s.norm;
+
+    // ── Stutter movement: pan + volume per repeat, or the gater ──
+    float pan = 0.0f, gainDb = 0.0f;
+    v->gater = false; v->gaterLow = 1.0f; v->gaterEnv = 1.0f; v->gaterPos = 0.0;
+    const float amt = juce::jlimit (0.0f, 1.0f, p.move / 100.0f);
+    if (amt > 0.0f)
+    {
+        const auto prof = moveProfile (s.pattern.style);
+        int shape = juce::jlimit (0, numMoveShapes - 1, p.moveShape);
+        if (shape == moveAuto) shape = prof.gater ? moveGater : (run >= 4 ? moveFadeIn : moveFadeOut);
+        if (rep > 0)
+            pan = (rep % 2 == 1 ? -1.0f : 1.0f) * (shape == movePingPong ? amt : prof.panWidth * amt);
+        if (shape == moveFadeOut && rep > 0)
+            gainDb = juce::jmax (-12.0f, -juce::jmax (prof.decayDb, 1.5f) * amt * (float) rep);   // long rolls never vanish
+        if (shape == moveFadeIn && run > 1)
+            gainDb = -prof.riseDb * amt * (float) (run - 1 - rep) / (float) (run - 1);
+        if (shape == moveGater)
+        {
+            v->gater = true;
+            v->gaterLow = 1.0f - 0.92f * amt;
+            v->gaterPeriod = juce::jmax (8.0, 0.125 * 60.0 / bpm * sr);   // 1/32 note
+        }
+    }
+    if (e.pan != 0) pan = e.pan / 100.0f;   // a hand-set pan always wins
+    if (gainDb != 0.0f) v->level *= juce::Decibels::decibelsToGain (gainDb);
+    if (pan == 0.0f) { v->gL = 1.0f; v->gR = 1.0f; }
+    else
+    {
+        const float th = (juce::jlimit (-1.0f, 1.0f, pan) + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
+        v->gL = juce::jmin (1.0f, juce::MathConstants<float>::sqrt2 * std::cos (th));
+        v->gR = juce::jmin (1.0f, juce::MathConstants<float>::sqrt2 * std::sin (th));
+    }
     v->age = ++voiceCounter;
-    currentEvent = idx;
 }
 
 void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L, float* R, int from, int to, double bpm)
@@ -111,11 +171,19 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
             const float envEnd = juce::jmin (1.0f, (float) dist / fadeOut);
             if (v.gateLeft > 0 && --v.gateLeft == 0 && (! v.releasing || v.relStep < relGate)) { v.releasing = true; v.relStep = relGate; }
             if (v.releasing) { v.rel -= v.relStep; if (v.rel <= 0.0f) { v.active = false; continue; } }
-            const float g = v.level * envIn * envEnd * v.rel;
+            float g = v.level * envIn * envEnd * v.rel;
+            if (v.gater)
+            {
+                const float target = v.gaterPos < v.gaterPeriod * 0.5 ? 1.0f : v.gaterLow;
+                v.gaterEnv += (target - v.gaterEnv) * gaterSmooth;
+                if ((v.gaterPos += 1.0) >= v.gaterPeriod) v.gaterPos -= v.gaterPeriod;
+                g *= v.gaterEnv;
+            }
             const auto& b = v.data->buf;
             const float l = read (b, 0, v.pos);
             const float r = b.getNumChannels() > 1 ? read (b, 1, v.pos) : l;
-            cl += l * g; cr += r * g;
+            if (v.gL == 1.0f && v.gR == 1.0f) { cl += l * g; cr += r * g; }   // centred: exactly as 1.0 did
+            else { cl += l * (g * v.gL); cr += r * (g * v.gR); }
             v.pos += v.rate * v.dir;
         }
 
@@ -208,26 +276,34 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
             const auto& ev = snap->pattern.events;
             const double loopBeats = snap->pattern.bars * 4.0;
             const double lo = anchorPpq + (double) sinceAnchor * bps, hi = anchorPpq + (double) (sinceAnchor + m) * bps;
-            std::array<std::pair<int, int>, 96> trig;
+            struct Trig { int at, event, sub, nsub; };
+            std::array<Trig, 96> trig;
             int nt = 0;
             for (double c = std::floor ((lo - bps) / loopBeats); c <= std::floor (hi / loopBeats) && nt < (int) trig.size(); c += 1.0)
                 for (int k = 0; k < (int) ev.size() && nt < (int) trig.size(); ++k)
                 {
-                    const double e = c * loopBeats + tickToBeats (ev[(size_t) k].tick, p.swing);
-                    const auto at = (juce::int64) std::ceil ((e - anchorPpq) / bps - 1.0e-6);
-                    if (at >= sinceAnchor && at < sinceAnchor + m)
+                    const auto& x = ev[(size_t) k];
+                    const int rt = rollTicks (x.roll);
+                    const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;   // per-chop REPEAT
+                    for (int sub = 0; sub < nsub && nt < (int) trig.size(); ++sub)
                     {
-                        trig[(size_t) nt++] = { (int) (at - sinceAnchor), k };
-                        if (log != nullptr) log->push_back ({ totalSamples + (at - sinceAnchor), k, e });
+                        const double e = c * loopBeats + tickToBeats (x.tick + sub * rt, p.swing);
+                        const auto at = (juce::int64) std::ceil ((e - anchorPpq) / bps - 1.0e-6);
+                        if (at >= sinceAnchor && at < sinceAnchor + m)
+                        {
+                            trig[(size_t) nt++] = { (int) (at - sinceAnchor), k, sub, nsub };
+                            if (log != nullptr && sub == 0) log->push_back ({ totalSamples + (at - sinceAnchor), k, e });
+                        }
                     }
                 }
-            std::sort (trig.begin(), trig.begin() + nt);
+            std::sort (trig.begin(), trig.begin() + nt, [] (const Trig& x, const Trig& y)
+                       { return x.at != y.at ? x.at < y.at : (x.event != y.event ? x.event < y.event : x.sub < y.sub); });
             int cur = 0;
             for (int t = 0; t < nt; ++t)
             {
-                renderSpan (snap, p, l, r, cur, trig[(size_t) t].first, bpm);
-                cur = trig[(size_t) t].first;
-                startVoice (*snap, p, trig[(size_t) t].second, bpm);
+                renderSpan (snap, p, l, r, cur, trig[(size_t) t].at, bpm);
+                cur = trig[(size_t) t].at;
+                startVoice (*snap, p, trig[(size_t) t].event, trig[(size_t) t].sub, trig[(size_t) t].nsub, bpm);
             }
             renderSpan (snap, p, l, r, cur, m, bpm);
             sinceAnchor += m;

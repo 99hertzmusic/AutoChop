@@ -455,32 +455,96 @@ double tickToBeats (double tick, float swingPercent)
 juce::String Pattern::toString() const
 {
     juce::String s;
-    s << "1|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|";
+    s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << (edited ? 1 : 0) << "|";
     for (auto& e : events)
-        s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level << ";";
+        s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level
+          << "," << e.pan << "," << e.roll << "," << e.offset << ";";
     return s;
 }
 
 Pattern Pattern::fromString (const juce::String& str)
 {
+    // "1|style|bars|seed|n|events" (v1.0: 6 fields per event) or "2|style|bars|seed|n|edited|events" (9 fields).
     Pattern p;
     auto parts = juce::StringArray::fromTokens (str, "|", "");
-    if (parts.size() < 6 || parts[0] != "1") { p.bars = 0; return p; }
+    const bool v2 = parts.size() >= 7 && parts[0] == "2";
+    if (! v2 && (parts.size() < 6 || parts[0] != "1")) { p.bars = 0; return p; }
     p.style = juce::jlimit (0, numStyles - 1, parts[1].getIntValue());
     p.bars = juce::jlimit (1, 4, parts[2].getIntValue());
     p.seed = (uint32_t) parts[3].getLargeIntValue();
     p.numSlices = parts[4].getIntValue();
-    for (auto& ev : juce::StringArray::fromTokens (parts[5], ";", ""))
+    p.edited = v2 && parts[5].getIntValue() != 0;
+    for (auto& ev : juce::StringArray::fromTokens (parts[v2 ? 6 : 5], ";", ""))
     {
         auto f = juce::StringArray::fromTokens (ev, ",", "");
-        if (f.size() != 6) continue;
+        if (f.size() != (v2 ? 9 : 6)) continue;
         Event e;
         e.tick = f[0].getIntValue(); e.len = f[1].getIntValue(); e.slice = f[2].getIntValue();
         e.semis = f[3].getIntValue(); e.reverse = f[4].getIntValue() != 0; e.level = f[5].getIntValue();
+        if (v2)
+        {
+            e.pan = juce::jlimit (-100, 100, f[6].getIntValue());
+            e.roll = juce::jlimit (0, numRolls - 1, f[7].getIntValue());
+            e.offset = juce::jmax (0, f[8].getIntValue());
+        }
         if (e.tick < 0 || e.tick >= p.lengthTicks() || e.len <= 0 || e.slice < 0) continue;
         p.events.push_back (e);
     }
+    annotateRepeats (p);
     return p;
+}
+
+void annotateRepeats (Pattern& p)
+{
+    auto& ev = p.events;
+    for (size_t i = 0; i < ev.size(); ++i)
+    {
+        const bool cont = i > 0 && ev[i].slice == ev[i - 1].slice && ev[i].reverse == ev[i - 1].reverse
+                          && ev[i].tick - ev[i - 1].tick <= ticksPerStep && ev[i - 1].roll == rollOff && ev[i].roll == rollOff;
+        ev[i].rep = cont ? ev[i - 1].rep + 1 : 0;
+    }
+    for (size_t i = ev.size(); i-- > 0;)
+        ev[i].run = (i + 1 < ev.size() && ev[i + 1].rep > 0) ? ev[i + 1].run : ev[i].rep + 1;
+}
+
+void tidyPattern (Pattern& p, int numSlices)
+{
+    p.numSlices = numSlices;
+    std::vector<Event> keep;
+    for (auto e : p.events)
+    {
+        if (e.tick < 0 || e.tick >= p.lengthTicks() || numSlices <= 0) continue;
+        e.slice = juce::jlimit (0, numSlices - 1, e.slice);
+        e.semis = juce::jlimit (-24, 24, e.semis);
+        e.level = juce::jlimit (0, 100, e.level);
+        e.pan = juce::jlimit (-100, 100, e.pan);
+        e.roll = juce::jlimit (0, numRolls - 1, e.roll);
+        e.offset = juce::jmax (0, e.offset);
+        keep.push_back (e);
+    }
+    std::stable_sort (keep.begin(), keep.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    std::vector<Event> uniq;
+    for (auto& e : keep)
+    {
+        if (! uniq.empty() && uniq.back().tick == e.tick) uniq.back() = e;
+        else uniq.push_back (e);
+    }
+    for (auto& e : uniq) e.len = juce::jlimit (3, p.lengthTicks() - e.tick, e.len);
+    p.events = uniq;
+    annotateRepeats (p);
+}
+
+Pattern resizePattern (const Pattern& p, int bars)
+{
+    Pattern r = p;
+    r.bars = bars >= 4 ? 4 : (bars >= 2 ? 2 : 1);
+    r.events.clear();
+    const int oldLen = p.lengthTicks(), newLen = r.lengthTicks();
+    for (int base = 0; base < newLen; base += oldLen)
+        for (auto e : p.events)
+            if (e.tick + base < newLen) { e.tick += base; r.events.push_back (e); }
+    tidyPattern (r, p.numSlices);
+    return r;
 }
 
 // ── Pattern generation ────────────────────────────────────────────────────────
@@ -790,6 +854,326 @@ std::vector<Bar> gen_ambient (Gen& g, int bars)
     if (bars == 4 && ! out[3].empty()) out[3].back().reverse = ! out[3].back().reverse;
     return out;
 }
+
+// ── v1.1 styles (research: reports/Stutter house vocal chops.md) ──
+// A run of the same chop every `stepT` ticks from `fromTick` to `toTick`, levels ramping l0 -> l1.
+Bar rollRun (int fromTick, int toTick, int stepT, int slice, const std::vector<int>& semis, int l0, int l1, int len = 0)
+{
+    Bar b;
+    const int n = juce::jmax (1, (toTick - fromTick) / stepT);
+    for (int j = 0; j < n; ++j)
+        b.push_back (ev (fromTick + j * stepT, len > 0 ? len : juce::jmax (3, stepT - 1), slice,
+                         semis.empty() ? 0 : semis[(size_t) juce::jmin (j, (int) semis.size() - 1)], false, l0 + (l1 - l0) * j / juce::jmax (1, n - 1)));
+    return b;
+}
+
+Bar withTickFill (Bar b, const Bar& fill, int fromTick, int toTick)
+{
+    eraseRange (b, fromTick, toTick);
+    b.insert (b.end(), fill.begin(), fill.end());
+    std::sort (b.begin(), b.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    return b;
+}
+
+void ensureDownbeat (Bar& a, int slice, int len)
+{
+    std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    if (a.empty() || a.front().tick != 0)
+    {
+        eraseRange (a, 0, ticksPerStep);
+        a.insert (a.begin(), ev (0, len, slice, 0, false, 100));
+    }
+}
+
+// 2 / 4 bars: A B A END (END = B with the style's fill), 1 bar: A.
+std::vector<Bar> arrange (const Bar& a, const Bar& b, const Bar& end, int bars)
+{
+    std::vector<Bar> out;
+    for (int i = 0; i < bars; ++i) out.push_back (i % 2 == 0 ? a : b);
+    if (bars >= 2) out[(size_t) bars - 1] = end;
+    return out;
+}
+
+// Overmono / Interplanetary Criminal: driving 8ths, stutters flipping between the chop and an octave down.
+std::vector<Bar> gen_stutterDark (Gen& g, int bars)
+{
+    auto pal = g.palette (3, false);
+    std::vector<int> slotSemis { 0, -12, g.rng.chance (0.5) ? -5 : -7 };
+    Bar a;
+    int s = 0;
+    while (s < 16)
+    {
+        const double r = g.rng.uniform();
+        if (s % 2 == 0 && r < 0.4)
+        {
+            const int n = juce::jmin (16 - s, std::vector<int> { 2, 3, 4 }[(size_t) g.rng.below (3)]);
+            const size_t slot = (size_t) (g.rng.chance (0.7) ? 0 : 2);
+            for (int j = 0; j < n; ++j)
+                a.push_back (ev ((s + j) * ticksPerStep, 10, pal[slot], slotSemis[slot] + (j % 2 == 1 ? -12 : 0), false, j == 0 ? 100 : 88));
+            s += n;
+        }
+        else if (r < 0.78)
+        {
+            const size_t slot = (size_t) g.rng.below ((int) pal.size());
+            a.push_back (ev (s * ticksPerStep, 2 * ticksPerStep - 3, pal[slot], slotSemis[slot], false, s % 4 == 0 ? 100 : 90));
+            s += 2;
+        }
+        else s += 2 - s % 2;
+    }
+    ensureDownbeat (a, pal[0], 2 * ticksPerStep - 3);
+    Bar b = a;
+    if (! b.empty()) { b.back().slice = pal[1]; b.back().semis = -12; }
+    std::vector<int> flip;
+    for (int j = 0; j < 8; ++j) flip.push_back (j % 2 == 0 ? 0 : -12);
+    const Bar end = withTickFill (b, rollRun (14 * ticksPerStep, 16 * ticksPerStep, 6, pal[0], flip, 75, 100), 14 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
+
+// "Tremor / flutter house": a few long held chops; MOVE's gater + ping-pong do the flutter.
+std::vector<Bar> gen_flutterGate (Gen& g, int bars)
+{
+    auto pal = g.palette (2, true);
+    static const std::vector<std::vector<int>> rhythms { { 0, 6, 10 }, { 0, 4, 8, 12 }, { 0, 3, 8, 11 }, { 0, 6, 8, 14 } };
+    auto make = [&] (const std::vector<int>& rh, bool lift)
+    {
+        Bar a;
+        for (size_t i = 0; i < rh.size(); ++i)
+        {
+            const int slice = i == 0 || pal.size() < 2 || ! g.rng.chance (0.35) ? pal[0] : pal[1];
+            const int semis = lift && i + 1 == rh.size() ? 12 : 0;
+            a.push_back (ev (rh[i] * ticksPerStep, ticksPerStep, slice, semis, false, i == 0 ? 100 : 92));
+        }
+        legato (a, 6 * ticksPerStep, 2 * ticksPerStep);
+        return a;
+    };
+    const Bar a = make (rhythms[(size_t) g.rng.below ((int) rhythms.size())], false);
+    const Bar b = make (rhythms[(size_t) g.rng.below ((int) rhythms.size())], g.rng.chance (0.5));
+    const Bar end = withTickFill (b, rollRun (12 * ticksPerStep, 16 * ticksPerStep, 6, pal[0], { 0 }, 60, 100), 12 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
+
+// Speed garage: the hook on the one, short stabs on the off-beat 8ths, octave-down answers.
+std::vector<Bar> gen_speedGarage (Gen& g, int bars)
+{
+    auto pal = g.palette (3, false);
+    auto make = [&] (bool answer)
+    {
+        Bar a;
+        a.push_back (ev (0, 2 * ticksPerStep, pal[0], 0, false, 100));
+        for (int st : { 2, 6, 10, 14 })
+            if (st == 2 || st == 10 || g.rng.chance (0.65))
+            {
+                const int slice = pal.size() > 1 ? pal[(size_t) (1 + g.rng.below ((int) pal.size() - 1))] : pal[0];
+                const int semis = (answer && st == 14) ? -12 : (g.rng.chance (0.25) ? -12 : (g.rng.chance (0.2) ? -5 : 0));
+                a.push_back (ev (st * ticksPerStep, 8, slice, semis, false, 95));
+            }
+        if (g.rng.chance (0.45)) a.push_back (ev (7 * ticksPerStep, 8, pal[0], 0, false, 80));
+        if (g.rng.chance (0.35)) a.push_back (ev (15 * ticksPerStep, 8, pal[0], 0, false, 80));
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make (false), b = make (true);
+    const Bar end = withTickFill (b, rollRun (12 * ticksPerStep, 16 * ticksPerStep, ticksPerStep, pal[0], { 0 }, 100, 100, 10), 12 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
+
+// Bassline: bouncy 16ths, lots of quick pairs, pitched up an octave a lot.
+std::vector<Bar> gen_bassline (Gen& g, int bars)
+{
+    auto pal = g.palette (3, false);
+    std::vector<int> slotSemis { 0, 12, g.rng.chance (0.5) ? 7 : 5 };
+    static const std::vector<std::vector<int>> shapes { { 0, 3, 6, 8, 11, 14 }, { 0, 2, 6, 10, 11, 14 }, { 0, 3, 6, 10, 12, 14 } };
+    auto make = [&] (const std::vector<int>& shape)
+    {
+        Bar a;
+        std::vector<bool> used (16, false);
+        for (int s : shape) used[(size_t) s] = true;
+        for (int s : shape)
+        {
+            const int slot = s == 0 ? 0 : g.rng.below ((int) pal.size());
+            const int semis = g.rng.chance (0.3) ? 12 : slotSemis[(size_t) slot];
+            a.push_back (ev (s * ticksPerStep, 10, pal[(size_t) slot], semis, false, s % 4 == 0 ? 100 : 90));
+            if (s + 1 < 16 && ! used[(size_t) s + 1] && g.rng.chance (0.5))
+            {
+                used[(size_t) s + 1] = true;
+                a.push_back (ev ((s + 1) * ticksPerStep, 10, pal[(size_t) slot], semis, false, 82));
+            }
+        }
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make (shapes[(size_t) g.rng.below ((int) shapes.size())]);
+    const Bar b = make (shapes[(size_t) g.rng.below ((int) shapes.size())]);
+    const Bar end = g.rng.chance (0.6) ? withTickFill (b, rollRun (12 * ticksPerStep, 16 * ticksPerStep, ticksPerStep, pal[0], { 0, 5, 7, 12 }, 85, 100, 10), 12 * ticksPerStep, 16 * ticksPerStep)
+                                       : b;
+    return arrange (a, b, end, bars);
+}
+
+// Future garage: sparse, long, pitched-down chops on a heavy shuffle, reversed swells.
+std::vector<Bar> gen_futureGarage (Gen& g, int bars)
+{
+    auto pal = g.palette (3, true);
+    auto make = [&]
+    {
+        Bar a;
+        std::vector<int> cand { 0, 3, 7, 10, 11, 14 }, pos { 0 };
+        const int count = 3 + g.rng.below (2);
+        while ((int) pos.size() < count && ! cand.empty())
+        {
+            const int k = g.rng.below ((int) cand.size());
+            const int s = cand[(size_t) k];
+            cand.erase (cand.begin() + k);
+            bool ok = true;
+            for (int q : pos) if (std::abs (q - s) < 2) ok = false;
+            if (ok) pos.push_back (s);
+        }
+        std::sort (pos.begin(), pos.end());
+        for (int s : pos)
+        {
+            const int semis = std::vector<int> { 0, -5, -12, 7, 0 }[(size_t) g.rng.below (5)];
+            a.push_back (ev (s * ticksPerStep, ticksPerStep, g.choose (pal, s, s == 0), semis, false, s == 0 ? 95 : 82));
+        }
+        legato (a, 4 * ticksPerStep, 2 * ticksPerStep);
+        if (g.rng.chance (0.5))
+        {
+            eraseRange (a, 6 * ticksPerStep, 8 * ticksPerStep);
+            a.push_back (ev (6 * ticksPerStep, 2 * ticksPerStep, pal[0], -5, true, 85));
+        }
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make(), b = make();
+    Bar end = b;
+    if (! end.empty()) { end.back().reverse = ! end.back().reverse; }
+    return arrange (a, b, end, bars);
+}
+
+// Jersey club: chops ride the kick, triplet "bed squeak" runs on the last beat.
+std::vector<Bar> gen_jerseyClub (Gen& g, int bars)
+{
+    auto pal = g.palette (2, false);
+    const int other = pal.size() > 1 ? pal[1] : pal[0];
+    static const std::vector<std::vector<int>> kicks { { 0, 3, 6, 8 }, { 0, 3, 6, 10 }, { 0, 2, 6, 8 } };
+    auto make = [&] (int fillKind)
+    {
+        Bar a;
+        for (int s : kicks[(size_t) g.rng.below ((int) kicks.size())])
+            a.push_back (ev (s * ticksPerStep, 10, s == 0 || g.rng.chance (0.6) ? pal[0] : other, 0, false, s == 0 ? 100 : 90));
+        if (fillKind == 0)        // 1/8 triplets on beat 4
+            for (int j = 0; j < 3; ++j) a.push_back (ev (144 + j * 16, 14, other, 0, false, j == 0 ? 100 : 88));
+        else                      // 1/16 triplet run across beat 4
+            for (int j = 0; j < 6; ++j) a.push_back (ev (144 + j * 8, 7, pal[0], j == 5 ? 12 : 0, false, 80 + j * 4));
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make (0), b = make (g.rng.chance (0.6) ? 1 : 0), end = make (1);
+    return arrange (a, b, end, bars);
+}
+
+// Afro house: laid-back call (first half) and answer (second half), half the density.
+std::vector<Bar> gen_afroHouse (Gen& g, int bars)
+{
+    auto pal = g.palette (4, false);
+    auto make = [&] (bool answer)
+    {
+        Bar a;
+        const std::vector<int> pos = answer ? std::vector<int> { 2, 6, 10, 13 } : std::vector<int> { 0, 3, 6, 10 };
+        for (int s : pos)
+        {
+            if (s != pos[0] && g.rng.chance (0.25)) continue;
+            const int slice = g.choose (pal, s + (answer ? 16 : 0), s == 0);
+            a.push_back (ev (s * ticksPerStep, ticksPerStep, slice, answer && s == 13 && g.rng.chance (0.5) ? -12 : 0, false, s == 0 ? 100 : 88));
+        }
+        legato (a, 3 * ticksPerStep, ticksPerStep);
+        return a;
+    };
+    const Bar a = make (false), b = make (true);
+    return arrange (a, b, b, bars);
+}
+
+// Tech house: one short word on the off-beats, 16th pickups, a repeat run into the next bar.
+std::vector<Bar> gen_techHouse (Gen& g, int bars)
+{
+    auto pal = g.palette (2, false);
+    const int word = pal[0];
+    Bar a;
+    for (int s : { 2, 6, 10, 14 }) a.push_back (ev (s * ticksPerStep, 8, word, 0, false, 100));
+    for (int s : { 7, 15 }) if (g.rng.chance (0.55)) a.push_back (ev (s * ticksPerStep, 8, word, 0, false, 78));
+    if (g.rng.chance (0.4) && pal.size() > 1) a.push_back (ev (0, 10, pal[1], 0, false, 90));
+    std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    Bar b = a;
+    if (g.rng.chance (0.5)) { eraseRange (b, 11 * ticksPerStep, 12 * ticksPerStep); b.push_back (ev (11 * ticksPerStep, 8, word, 0, false, 80)); }
+    std::sort (b.begin(), b.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    const Bar end = withTickFill (b, rollRun (12 * ticksPerStep, 16 * ticksPerStep, ticksPerStep, word, { 0 }, 75, 100, 8), 12 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
+
+// Drum & bass / jungle: chops on the snares (beats 2 + 4), pickups, 1/32 rolls rising a semitone a hit.
+std::vector<Bar> gen_drumAndBass (Gen& g, int bars)
+{
+    auto pal = g.palette (3, false);
+    auto make = [&]
+    {
+        Bar a;
+        a.push_back (ev (4 * ticksPerStep, 2 * ticksPerStep, pal[0], 0, false, 100));
+        a.push_back (ev (12 * ticksPerStep, 2 * ticksPerStep, pal[0], 0, false, 100));
+        for (int s : { 0, 7, 10, 14, 15 })
+            if (g.rng.chance (s == 0 ? 0.6 : 0.35))
+                a.push_back (ev (s * ticksPerStep, s == 0 ? 2 * ticksPerStep : 9, pal[(size_t) g.rng.below ((int) pal.size())], 0, false, 84));
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make(), b = make();
+    const Bar end = withTickFill (b, rollRun (12 * ticksPerStep, 16 * ticksPerStep, 6, pal[0], { 0, 1, 2, 3, 4, 5, 6, 7 }, 65, 100), 12 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
+
+// Trance gate: one held vowel cut by a 16-step gate. Each step carries on through the vowel (offset).
+std::vector<Bar> gen_tranceGate (Gen& g, int bars)
+{
+    auto pal = g.palette (1, true);
+    static const char* gates[] = { "x.xx.xx.x.xx.x.x", "xx.x.xx.xx.x.xx.", "x.x.xx.xx.x.x.xx", "xxx.x.xxx.x.x.x." };
+    auto make = [&] (int semis)
+    {
+        const char* gp = gates[g.rng.below (4)];
+        Bar a;
+        for (int s = 0; s < 16; ++s)
+            if (gp[s] == 'x')
+            {
+                auto e = ev (s * ticksPerStep, 8, pal[0], semis, false, s % 4 == 0 ? 100 : 86);
+                e.offset = (s % 8) * ticksPerStep;
+                a.push_back (e);
+            }
+        return a;
+    };
+    const Bar a = make (0), b = make (0), end = make (12);
+    return arrange (a, b, end, bars);
+}
+
+// Trap: half-time, sparse hits, a hi-hat style roll (1/32 then 1/16 triplets) with octave jumps.
+std::vector<Bar> gen_trap (Gen& g, int bars)
+{
+    auto pal = g.palette (3, false);
+    auto make = [&] (bool roll)
+    {
+        Bar a;
+        a.push_back (ev (0, 3 * ticksPerStep, pal[0], 0, false, 100));
+        a.push_back (ev (8 * ticksPerStep, 2 * ticksPerStep, pal[0], 0, false, 96));
+        for (int s : { 3, 6, 11, 14 })
+            if (g.rng.chance (0.45)) a.push_back (ev (s * ticksPerStep, 10, pal[(size_t) g.rng.below ((int) pal.size())], 0, false, 86));
+        if (roll)
+        {
+            eraseRange (a, 144, 192);
+            const int sl = pal.size() > 1 ? pal[1] : pal[0];
+            for (int j = 0; j < 4; ++j) a.push_back (ev (144 + j * 6, 5, sl, 0, false, 80 + j * 4));
+            for (int j = 0; j < 3; ++j) a.push_back (ev (168 + j * 8, 7, sl, j == 0 ? -12 : 7, false, 92));
+        }
+        std::sort (a.begin(), a.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+        return a;
+    };
+    const Bar a = make (false), b = make (g.rng.chance (0.6)), end = make (true);
+    return arrange (a, b, end, bars);
+}
 } // namespace
 
 Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed)
@@ -809,6 +1193,17 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
         case ukGarage:     barList = gen_ukGarage (g, p.bars); break;
         case futurePop:    barList = gen_futurePop (g, p.bars); break;
         case ambient:      barList = gen_ambient (g, p.bars); break;
+        case stutterDark:  barList = gen_stutterDark (g, p.bars); break;
+        case flutterGate:  barList = gen_flutterGate (g, p.bars); break;
+        case speedGarage:  barList = gen_speedGarage (g, p.bars); break;
+        case bassline:     barList = gen_bassline (g, p.bars); break;
+        case futureGarage: barList = gen_futureGarage (g, p.bars); break;
+        case jerseyClub:   barList = gen_jerseyClub (g, p.bars); break;
+        case afroHouse:    barList = gen_afroHouse (g, p.bars); break;
+        case techHouse:    barList = gen_techHouse (g, p.bars); break;
+        case drumAndBass:  barList = gen_drumAndBass (g, p.bars); break;
+        case tranceGate:   barList = gen_tranceGate (g, p.bars); break;
+        case trap:         barList = gen_trap (g, p.bars); break;
         default:           barList = gen_deepHouse (g, p.bars); break;
     }
     for (int b = 0; b < (int) barList.size(); ++b)
@@ -831,6 +1226,192 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
     }
     for (auto& e : uniq) e.len = juce::jlimit (3, p.lengthTicks() - e.tick, e.len);
     p.events = uniq;
+    annotateRepeats (p);
     return p;
+}
+
+
+// ── Manual editing ────────────────────────────────────────────────────────────
+void measureSlice (const juce::AudioBuffer<float>& audio, Slice& s)
+{
+    const int ch = juce::jmax (1, audio.getNumChannels());
+    double sum = 0.0; float pk = 0.0f;
+    for (int k = juce::jmax (0, s.start); k < juce::jmin (audio.getNumSamples(), s.end); ++k)
+    {
+        float v = 0.0f;
+        for (int c = 0; c < audio.getNumChannels(); ++c) v += audio.getSample (c, k);
+        v /= (float) ch;
+        sum += (double) v * v; pk = juce::jmax (pk, std::abs (v));
+    }
+    s.rms = (float) std::sqrt (sum / juce::jmax (1, s.length()));
+    s.peak = pk;
+}
+
+static int quietestNear (const juce::AudioBuffer<float>& audio, int target, int radius, int lo, int hi)
+{
+    const auto mono = monoOf (audio);
+    const int win = juce::jmax (8, radius / 16);
+    int best = target; double bestE = 1e30;
+    for (int p = juce::jmax (lo, target - radius); p <= juce::jmin (hi, target + radius); p += juce::jmax (1, win / 2))
+    {
+        double e = 0.0;
+        for (int q = juce::jmax (0, p - win); q < juce::jmin ((int) mono.size(), p + win); ++q) e += std::abs (mono[(size_t) q]);
+        if (e < bestE) { bestE = e; best = p; }
+    }
+    return nearestZeroCrossing (mono.data(), (int) mono.size(), best, juce::jmax (1, win / 4));
+}
+
+std::vector<Slice> resliceTo (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int n)
+{
+    auto out = sliceAudio (audio, sr, loopBpm);
+    if (out.empty()) return out;
+    const int minLen = (int) std::ceil (minSliceSeconds * sr);
+    n = juce::jlimit (1, maxSlices, n);
+    while ((int) out.size() > n)
+    {
+        size_t k = 0;
+        for (size_t i = 1; i < out.size(); ++i) if (out[i].length() < out[k].length()) k = i;
+        const size_t a = k == 0 ? 0 : (k == out.size() - 1 || out[k - 1].length() <= out[k + 1].length() ? k - 1 : k);
+        Slice m; m.start = out[a].start; m.end = out[a + 1].end;
+        measureSlice (audio, m);
+        out[a] = m;
+        out.erase (out.begin() + (long) a + 1);
+    }
+    while ((int) out.size() < n)
+    {
+        size_t k = 0;
+        for (size_t i = 1; i < out.size(); ++i) if (out[i].length() > out[k].length()) k = i;
+        auto& s = out[k];
+        if (s.length() < 2 * minLen) break;   // nothing long enough left to split
+        const int cut = juce::jlimit (s.start + minLen, s.end - minLen,
+                                      quietestNear (audio, s.start + s.length() / 2, s.length() / 4, s.start + minLen, s.end - minLen));
+        Slice b; b.start = cut; b.end = s.end;
+        s.end = cut;
+        measureSlice (audio, s); measureSlice (audio, b);
+        out.insert (out.begin() + (long) k + 1, b);
+    }
+    return out;
+}
+
+bool moveSliceStart (std::vector<Slice>& slices, const juce::AudioBuffer<float>& audio, double sr, int i, int newStart)
+{
+    if (i < 0 || i >= (int) slices.size()) return false;
+    const int minLen = (int) std::ceil (minSliceSeconds * sr);
+    auto& s = slices[(size_t) i];
+    const int lo = i > 0 ? slices[(size_t) i - 1].start + minLen : 0;
+    const int hi = s.end - minLen;
+    if (hi < lo) return false;
+    const int ns = juce::jlimit (lo, hi, newStart);
+    if (ns == s.start) return false;
+    if (i > 0)
+    {
+        auto& prev = slices[(size_t) i - 1];
+        if (prev.end >= s.start || prev.end > ns) { prev.end = ns; measureSlice (audio, prev); }   // touching: it follows
+    }
+    s.start = ns;
+    measureSlice (audio, s);
+    return true;
+}
+
+int addSliceMarker (std::vector<Slice>& slices, Pattern& p, const juce::AudioBuffer<float>& audio, double sr, int sample)
+{
+    const int minLen = (int) std::ceil (minSliceSeconds * sr);
+    const int total = audio.getNumSamples();
+    if ((int) slices.size() >= maxSlices || sample < 0 || sample >= total) return -1;
+    int idx = -1;
+    for (size_t k = 0; k < slices.size(); ++k)
+    {
+        auto& s = slices[k];
+        if (sample >= s.start && sample < s.end)
+        {
+            if (sample - s.start < minLen || s.end - sample < minLen) return -1;
+            Slice b; b.start = sample; b.end = s.end;
+            s.end = sample;
+            measureSlice (audio, s); measureSlice (audio, b);
+            slices.insert (slices.begin() + (long) k + 1, b);
+            idx = (int) k + 1;
+            break;
+        }
+    }
+    if (idx < 0)   // in a gap: a new slice up to the next one (max 2 s)
+    {
+        size_t k = 0;
+        while (k < slices.size() && slices[k].start < sample) ++k;
+        const int next = k < slices.size() ? slices[k].start : total;
+        Slice b; b.start = sample; b.end = juce::jmin (next, sample + (int) (2.0 * sr));
+        if (b.length() < minLen) return -1;
+        measureSlice (audio, b);
+        slices.insert (slices.begin() + (long) k, b);
+        idx = (int) k;
+    }
+    for (auto& e : p.events) if (e.slice >= idx) ++e.slice;
+    // The chops that played the split slice keep its first half (same index as before the split).
+    p.numSlices = (int) slices.size();
+    annotateRepeats (p);
+    return idx;
+}
+
+bool removeSliceMarker (std::vector<Slice>& slices, Pattern& p, const juce::AudioBuffer<float>& audio, int i)
+{
+    if (slices.size() <= 1 || i < 0 || i >= (int) slices.size()) return false;
+    const int into = i == 0 ? 0 : i - 1;           // index of the merged slice afterwards
+    if (i == 0) { slices[1].start = slices[0].start; measureSlice (audio, slices[1]); }
+    else        { slices[(size_t) i - 1].end = juce::jmax (slices[(size_t) i - 1].end, slices[(size_t) i].end); measureSlice (audio, slices[(size_t) i - 1]); }
+    slices.erase (slices.begin() + i);
+    for (auto& e : p.events)
+        if (e.slice == i) e.slice = into;
+        else if (e.slice > i) --e.slice;
+    p.numSlices = (int) slices.size();
+    annotateRepeats (p);
+    return true;
+}
+
+int eventAtStep (const Pattern& p, int step)
+{
+    for (size_t k = 0; k < p.events.size(); ++k)
+        if (p.events[k].tick >= step * ticksPerStep && p.events[k].tick < (step + 1) * ticksPerStep) return (int) k;
+    return -1;
+}
+
+bool addChopAtStep (Pattern& p, int step, int slice)
+{
+    if (step < 0 || step * ticksPerStep >= p.lengthTicks() || eventAtStep (p, step) >= 0) return false;
+    Event e;
+    e.tick = step * ticksPerStep;
+    e.slice = juce::jmax (0, slice);
+    int next = p.lengthTicks();
+    for (auto& x : p.events) if (x.tick > e.tick) { next = x.tick; break; }
+    e.len = juce::jlimit (ticksPerStep - 2, ticksPerBeat, next - e.tick);
+    e.level = 100;
+    p.events.push_back (e);
+    p.edited = true;
+    tidyPattern (p, p.numSlices);
+    return true;
+}
+
+bool removeChopsAtStep (Pattern& p, int step)
+{
+    const auto before = p.events.size();
+    p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&] (const Event& e)
+                    { return e.tick >= step * ticksPerStep && e.tick < (step + 1) * ticksPerStep; }), p.events.end());
+    if (p.events.size() == before) return false;
+    p.edited = true;
+    annotateRepeats (p);
+    return true;
+}
+
+bool moveChopToStep (Pattern& p, int eventIndex, int step)
+{
+    if (eventIndex < 0 || eventIndex >= (int) p.events.size() || step < 0 || step * ticksPerStep >= p.lengthTicks()) return false;
+    auto e = p.events[(size_t) eventIndex];
+    const int within = e.tick % ticksPerStep;   // keep a 1/32 or triplet position inside the step
+    const int t = step * ticksPerStep + within;
+    if (t == e.tick) return false;
+    for (size_t k = 0; k < p.events.size(); ++k)
+        if ((int) k != eventIndex && p.events[k].tick == t) return false;   // occupied
+    p.events[(size_t) eventIndex].tick = t;
+    p.edited = true;
+    tidyPattern (p, p.numSlices);
+    return true;
 }
 } // namespace ac
