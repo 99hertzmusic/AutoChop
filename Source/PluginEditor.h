@@ -215,7 +215,6 @@ private:
     int tab = tabSound;
     juce::OwnedArray<juce::TextButton> tabButtons;
     juce::TextButton chipmunkKey { "CHIPMUNK" }, fillsKey { "FILLS" }, chokeKey { "CHOKE" }, sliceWavsButton { "SLICES" };
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> chipmunkAtt, fillsAtt, chokeAtt;
     std::unique_ptr<SegmentControl> fillTypeKeys, fillEveryKeys, fillLenKeys, keysModeKeys, keyPlayKeys;
     void exportSliceWavs();
     Knob* knob (const juce::String& id);

@@ -1532,9 +1532,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("formant", "FORMANT", tabPitch).slider.setTooltip ("Moves the voice's character up or down without changing the note");
     addKnob ("random", "RANDOM", tabVary).slider.setTooltip ("Changes a few chops a little each bar (the same way for the same bar)");
     for (auto* b : { &chipmunkKey, &fillsKey, &chokeKey }) { b->setClickingTogglesState (false); addChildComponent (b); }
-    chipmunkAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "chipmunk", chipmunkKey);
-    fillsAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "fills", fillsKey);
-    chokeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "keyChoke", chokeKey);
+    // (no ButtonAttachment: it re-fires onClick when the parameter changes, which looped. The timer shows the state.)
     chipmunkKey.setTooltip ("On: the voice goes up with the pitch (the garage chipmunk). Off: same voice, new note");
     fillsKey.setTooltip ("A fill in the last bar (or half-bar) of every 4 or 8 bars");
     chokeKey.setTooltip ("On: a new key cuts the last one. Off: keys ring together");
@@ -1938,6 +1936,11 @@ void AutoChopAudioProcessorEditor::timerCallback()
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
     if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaint (sizeFollow.getBounds().expanded (4)); }
+    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" } })
+    {
+        const bool on = proc.apvts.getRawParameterValue (id)->load() > 0.5f;
+        if (b->getToggleState() != on) b->setToggleState (on, juce::dontSendNotification);
+    }
     if (undoButton.isEnabled() != proc.canUndo()) undoButton.setEnabled (proc.canUndo());   // greyed out when there's nothing to undo
     if (redoButton.isEnabled() != proc.canRedo()) redoButton.setEnabled (proc.canRedo());
     const int gs = proc.grabState.load();

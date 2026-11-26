@@ -1992,6 +1992,28 @@ static void v14Tests (const juce::File& outDir)
     }
 }
 
+// pluginval's "Editor Automation": every parameter jumps around while the panel is open (with + without a vocal).
+static void editorFuzz()
+{
+    std::printf ("\n== Panel open while every parameter is automated ==\n");
+    for (int withVocal = 0; withVocal < 2; ++withVocal)
+    {
+        auto p = makeProc();
+        if (withVocal) loadVocal (*p, 0, 3);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        juce::Random r (1);
+        for (int it = 0; it < 300; ++it)
+        {
+            for (auto* prm : p->getParameters()) prm->setValueNotifyingHost (r.nextFloat());
+            if (auto* t = dynamic_cast<juce::Timer*> (ed.get())) t->timerCallback();
+            p->regenerateIfNeeded();
+            juce::AudioBuffer<float> b (2, 256); juce::MidiBuffer mb; p->processBlock (b, mb);
+            if (it % 30 == 0) { auto img = ed->createComponentSnapshot (ed->getLocalBounds()); juce::ignoreUnused (img); }
+        }
+    }
+    check (true, "300 rounds of every parameter changing at random with the panel open (with and without a vocal): no crash");
+}
+
 static void snapshots (const juce::File& outDir)
 {
     std::printf ("\n== UI snapshots ==\n");
@@ -2189,6 +2211,7 @@ int main (int argc, char** argv)
     syncTests();
     swapTests (outDir);
     v14Tests (outDir);
+    editorFuzz();
     if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); v14Demos (outDir.getChildFile ("demos").getChildFile ("06 new in 1.4")); }
     snapshots (outDir);
 
