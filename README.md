@@ -1,6 +1,8 @@
 # AutoChop
 
-Drop a vocal loop into AutoChop. It finds the syllables, slices them and plays a chop pattern in time with your track. Five styles.
+Drop a vocal into AutoChop, or RECORD 1, 2 or 4 bars from a vocal track through the side chain. It slices it by word, syllable or phrase and plays a chop pattern in time with your track: 16 styles, MOVE (stutter pan + volume), FADE (soft edges), hand edits per slice and chop, UNDO / REDO.
+
+Test vocals in `Test/vocals/` are our own, made with VocalMaker (Kokoro TTS, Apache-2.0 voices, sung with the WORLD vocoder).
 
 Product page: https://99hertz.com/autochop
 
