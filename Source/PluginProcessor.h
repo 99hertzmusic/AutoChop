@@ -72,6 +72,24 @@ public:
     juce::String takeMessage() { const juce::SpinLock::ScopedLockType l (msgLock); auto m = pendingMessage; pendingMessage = {}; return m; }
     void chop();                                 // CHOP key: new random pattern in the current style
     void chopWithSeed (uint32_t seed);
+    // SLICES: new slices, same rhythm. RHYTHM: new rhythm, same slices. Both keep locked chops; both undo.
+    bool swapSlices (std::optional<uint32_t> seed = {});
+    bool newRhythm (std::optional<uint32_t> seed = {});
+
+    // STYLE picked on the panel: sets the style + its SWING / SPACE / MOVE, and its CHOP SIZE unless the user
+    // has set CHOP SIZE by hand (then it stays; "use the style's size" hands it back).
+    void pickStyle (int style);
+    void setSizeByHand (int size);
+    void followStyleSize();
+    std::atomic<bool> sizeHeld { false };
+
+    // ── MY RHYTHMS: saved rhythms (JSON in Music/99Hertz/AutoChop/Rhythms) ──
+    static juce::File rhythmFolder();
+    juce::Array<juce::File> rhythmFiles() const;
+    juce::var rhythmToJson (const juce::String& name) const;
+    bool saveRhythm (const juce::String& name, juce::String& error);
+    bool applyRhythm (const juce::var& json, juce::String& error);   // onto the loaded vocal (undoable)
+    bool loadRhythm (const juce::File& f, juce::String& error);
     void regenerateIfNeeded();                   // style / bars changed -> same seed, new pattern
     void setLoopBpm (double bpm);                // 0 = back to the detected tempo
     ac::Snapshot::Ptr getSnapshot() const;

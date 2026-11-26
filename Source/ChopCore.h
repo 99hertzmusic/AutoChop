@@ -75,12 +75,13 @@ struct Event
     int pan = 0;                        // -100 (left) .. +100 (right); 0 = centre, MOVE pans the repeats
     int roll = rollOff;                 // per-chop REPEAT: re-trigger at this rate for the chop's length
     int offset = 0;                     // ticks into the slice to start from (a gated vowel keeps moving on)
+    bool locked = false;                // right-click > Lock: CHOP / SLICES / RHYTHM leave this chop alone
     // Derived (annotateRepeats, never saved): position in a run of the same chop played back to back.
     int rep = 0, run = 1;
     bool operator== (const Event& o) const
     {
         return tick == o.tick && len == o.len && slice == o.slice && semis == o.semis && reverse == o.reverse && level == o.level
-            && pan == o.pan && roll == o.roll && offset == o.offset;
+            && pan == o.pan && roll == o.roll && offset == o.offset && locked == o.locked;
     }
 };
 
@@ -107,6 +108,17 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
 // Slices at a CHOP SIZE: syllables (sliceAudio), or syllables grouped into words / phrases at pauses and dips.
 std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size);
 std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syllables, int size);
+
+// SLICES (1.3.1): new slices, same rhythm. Every chop keeps its step, length, repeats, pitch, pan, volume, reverse;
+// only WHICH slice plays changes. A slice used several times maps to one new slice, so repeats stay repeats.
+// Uses the style pickers' weighting (the hook first). Locked chops keep theirs.
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed);
+// RHYTHM (1.3.1): a new rhythm in the style, playing the slices the pattern uses now. Locked chops stay.
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size);
+// Put the locked chops of `from` back into `p` (they replace whatever is on their step).
+void keepLocked (Pattern& p, const Pattern& from);
+// The strongest slice (what the styles treat as the hook).
+int hookSlice (const std::vector<Slice>& slices, double sr);
 
 // Marks runs: the same slice (same direction) played again within one 16th of the last hit is a repeat.
 void annotateRepeats (Pattern& p);

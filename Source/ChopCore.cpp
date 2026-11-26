@@ -458,7 +458,7 @@ juce::String Pattern::toString() const
     s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << ((edited ? 1 : 0) | (words ? 2 : 0)) << "|";
     for (auto& e : events)
         s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level
-          << "," << e.pan << "," << e.roll << "," << e.offset << ";";
+          << "," << e.pan << "," << e.roll << "," << e.offset << "," << (e.locked ? 1 : 0) << ";";
     return s;
 }
 
@@ -478,7 +478,7 @@ Pattern Pattern::fromString (const juce::String& str)
     for (auto& ev : juce::StringArray::fromTokens (parts[v2 ? 6 : 5], ";", ""))
     {
         auto f = juce::StringArray::fromTokens (ev, ",", "");
-        if (f.size() != (v2 ? 9 : 6)) continue;
+        if (v2 ? (f.size() != 9 && f.size() != 10) : f.size() != 6) continue;   // (1.3.1 added "locked")
         Event e;
         e.tick = f[0].getIntValue(); e.len = f[1].getIntValue(); e.slice = f[2].getIntValue();
         e.semis = f[3].getIntValue(); e.reverse = f[4].getIntValue() != 0; e.level = f[5].getIntValue();
@@ -487,6 +487,7 @@ Pattern Pattern::fromString (const juce::String& str)
             e.pan = juce::jlimit (-100, 100, f[6].getIntValue());
             e.roll = juce::jlimit (0, numRolls - 1, f[7].getIntValue());
             e.offset = juce::jmax (0, f[8].getIntValue());
+            e.locked = f.size() > 9 && f[9].getIntValue() != 0;
         }
         if (e.tick < 0 || e.tick >= p.lengthTicks() || e.len <= 0 || e.slice < 0) continue;
         p.events.push_back (e);
@@ -1588,5 +1589,75 @@ std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr
 std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size)
 {
     return groupSlices (audio, sr, loopBpm, sliceAudio (audio, sr, loopBpm), size);
+}
+
+// ── SLICES / RHYTHM / locks (1.3.1) ───────────────────────────────────────────
+int hookSlice (const std::vector<Slice>& slices, double sr)
+{
+    if (slices.empty()) return 0;
+    Gen g (slices, sr, 1);
+    return g.hook;
+}
+
+void keepLocked (Pattern& p, const Pattern& from)
+{
+    for (auto& e : from.events)
+    {
+        if (! e.locked || e.tick >= p.lengthTicks()) continue;
+        const int step = e.tick / ticksPerStep;
+        p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&] (const Event& x)
+                        { return x.tick / ticksPerStep == step; }), p.events.end());
+        p.events.push_back (e);
+    }
+    tidyPattern (p, p.numSlices);
+}
+
+// Distinct slices of the unlocked chops, most used first.
+static std::vector<int> usedSlices (const Pattern& p)
+{
+    std::map<int, int> n; std::vector<int> order;
+    for (auto& e : p.events) if (! e.locked) { if (n[e.slice]++ == 0) order.push_back (e.slice); }
+    std::stable_sort (order.begin(), order.end(), [&] (int a, int b) { return n[a] > n[b]; });
+    return order;
+}
+
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed)
+{
+    Pattern out = p;
+    const auto used = usedSlices (p);
+    if (used.empty() || slices.size() < 2) return out;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        Gen g (slices, sr, ((uint64_t) seed << 8) ^ 0x51ED5ull ^ (uint64_t) attempt * 7919u);
+        const auto pal = g.palette ((int) used.size(), p.words);   // hook first, then weighted picks (no repeats)
+        std::map<int, int> map;
+        for (size_t i = 0; i < used.size(); ++i)
+            map[used[i]] = pal.empty() ? used[i] : pal[i % pal.size()];
+        if (attempt == 0 && g.rng.chance (0.5) && pal.size() > 1) std::swap (map[used[0]], map[used[std::min<size_t> (1, used.size() - 1)]]);   // the hook doesn't always lead
+        bool differs = false;
+        for (auto& [a, b] : map) if (a != b) differs = true;
+        if (! differs && attempt < 7) continue;
+        for (auto& e : out.events) if (! e.locked) e.slice = map[e.slice];
+        break;
+    }
+    out.edited = true;
+    annotateRepeats (out);
+    return out;
+}
+
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size)
+{
+    auto fresh = generatePattern (slices, sr, style, bars, seed, size);
+    const auto oldUsed = usedSlices (p), newUsed = usedSlices (fresh);
+    if (! oldUsed.empty())
+    {
+        std::map<int, int> map;
+        for (size_t i = 0; i < newUsed.size(); ++i) map[newUsed[i]] = oldUsed[i % oldUsed.size()];
+        for (auto& e : fresh.events) e.slice = map[e.slice];
+    }
+    keepLocked (fresh, p);
+    fresh.edited = true;
+    annotateRepeats (fresh);
+    return fresh;
 }
 } // namespace ac

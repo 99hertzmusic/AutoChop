@@ -673,7 +673,27 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
             else if (press.index >= 0) { brushSlice = press.index; proc.audition (press.index); }
             break;
         case chop:
-            if (right) { const int step = s->pattern.events[(size_t) press.index].tick / ac::ticksPerStep; proc.removeChops (step); selectedTick = -1; msg ("CHOP REMOVED"); press = {}; }
+            if (right)
+            {
+                const int idx = press.index, step = s->pattern.events[(size_t) idx].tick / ac::ticksPerStep;
+                const bool locked = s->pattern.events[(size_t) idx].locked;
+                selectedTick = s->pattern.events[(size_t) idx].tick;
+                juce::PopupMenu m;
+                m.addItem (1, "Change its slice, pitch, length...");
+                m.addItem (2, locked ? "Unlock" : "Lock (CHOP / SLICES / RHYTHM leave it alone)");
+                m.addSeparator();
+                m.addItem (3, "Remove");
+                juce::Component::SafePointer<ChopDisplay> safe (this);
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, idx, step, locked] (int r)
+                {
+                    if (safe == nullptr) return;
+                    if (r == 1 && safe->onOpenChop) safe->onOpenChop();
+                    if (r == 2) safe->proc.editChop (idx, [locked] (ac::Event& e) { e.locked = ! locked; });
+                    if (r == 3) { safe->proc.removeChops (step); safe->selectedTick = -1; }
+                    safe->repaint();
+                });
+                press = {};
+            }
             else selectedTick = s->pattern.events[(size_t) press.index].tick;
             break;
         case lane:
@@ -826,7 +846,7 @@ void ChopDisplay::paint (juce::Graphics& g)
         case wave:   right = "CLICK: HEAR IT   DOUBLE-CLICK: ADD A LINE"; break;
         case marker: right = "DRAG: MOVE   DOUBLE-CLICK: REMOVE"; break;
         case lane:   right = "CLICK: ADD A CHOP (SLICE " + juce::String (brushNow + 1) + ")"; break;
-        case chop:   right = "DRAG: MOVE   DOUBLE-CLICK: EDIT   RIGHT-CLICK: REMOVE"; break;
+        case chop:   right = "DRAG: MOVE   DOUBLE-CLICK: CHANGE ITS SLICE + MORE   RIGHT-CLICK: LOCK / REMOVE"; break;
         case pillMinus: right = "FEWER SLICES"; break;
         case pillPlus:  right = "MORE SLICES"; break;
         case pillUndo:  right = "UNDO THE LAST CHANGE"; break;
@@ -960,6 +980,8 @@ void ChopDisplay::paint (juce::Graphics& g)
             g.setColour (Pal::level);
             g.drawRoundedRectangle (r.expanded (1.5f), 3.0f, 1.5f);
         }
+        if (e.locked)   // a small padlock in the corner
+            padlock (g, juce::Rectangle<float> (r.getRight() - 10.0f, r.getY() + 2.0f, 8.0f, 10.0f), Pal::level);
         if (r.getWidth() >= 14.0f)
         {
             juce::String t = juce::String (e.slice + 1);
@@ -1049,18 +1071,72 @@ juce::Rectangle<float> StyleBrowser::closeRect() const
 juce::Rectangle<float> StyleBrowser::itemRect (int style) const
 {
     const float pad = 16.0f, gap = 12.0f, top = 40.0f, rowH = 34.0f;
-    const float colW = ((float) getWidth() - 2 * pad - gap * (ac::numCategories - 1)) / ac::numCategories;
+    const float colW = ((float) getWidth() - 2 * pad - gap * ac::numCategories) / (ac::numCategories + 1);   // + MY RHYTHMS
     const int c = ac::categoryOf (style);
     int row = 0;
     for (int s = 0; s < style; ++s) if (ac::categoryOf (s) == c) ++row;
     return { pad + c * (colW + gap), top + 20.0f + row * (rowH + 4.0f), colW, rowH };
 }
 
+juce::Rectangle<float> StyleBrowser::rhythmRect (int row) const
+{
+    const float pad = 16.0f, gap = 12.0f, top = 60.0f, rowH = 28.0f;
+    const float colW = ((float) getWidth() - 2 * pad - gap * ac::numCategories) / (ac::numCategories + 1);
+    return { pad + ac::numCategories * (colW + gap), top + row * (rowH + 3.0f), colW, rowH };
+}
+
 int StyleBrowser::itemAt (juce::Point<float> p) const
 {
     if (closeRect().contains (p)) return -1;
     for (int s = 0; s < ac::numStyles; ++s) if (itemRect (s).contains (p)) return s;
+    if (rhythmRect (0).contains (p)) return saveItem;
+    for (int i = 0; i < juce::jmin (rhythms.size(), maxRhythmRows); ++i)
+        if (rhythmRect (i + 1).contains (p)) return i == maxRhythmRows - 1 && rhythms.size() > maxRhythmRows ? moreItem : rhythmBase + i;
     return -2;
+}
+
+void StyleBrowser::loadRhythm (int i)
+{
+    if (i < 0 || i >= rhythms.size()) return;
+    juce::String err;
+    const bool ok = proc.loadRhythm (rhythms[i], err);
+    if (onMessage) onMessage (ok ? "RHYTHM: " + rhythms[i].getFileNameWithoutExtension().toUpperCase() : err, ! ok);
+    if (ok && onClose) onClose();
+}
+
+void StyleBrowser::rhythmMenu (int i)
+{
+    if (i < 0 || i >= rhythms.size()) return;
+    juce::PopupMenu m;
+    m.addItem (1, "Use this rhythm");
+    m.addItem (2, "Rename...");
+    m.addItem (3, "Delete");
+    m.addItem (4, "Show in Finder");
+    juce::Component::SafePointer<StyleBrowser> safe (this);
+    const auto f = rhythms[i];
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, f, i] (int r)
+    {
+        if (safe == nullptr) return;
+        if (r == 1) safe->loadRhythm (i);
+        if (r == 3) { f.moveToTrash(); safe->refreshRhythms(); }
+        if (r == 4) f.revealToUser();
+        if (r == 2)
+        {
+            auto* w = new juce::AlertWindow ("Rename rhythm", "New name:", juce::MessageBoxIconType::NoIcon);
+            w->addTextEditor ("name", f.getFileNameWithoutExtension());
+            w->addButton ("Rename", 1, juce::KeyPress (juce::KeyPress::returnKey));
+            w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+            w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, f, w] (int res)
+            {
+                if (res == 1 && safe != nullptr)
+                {
+                    const auto n = juce::File::createLegalFileName (w->getTextEditorContents ("name").trim());
+                    if (n.isNotEmpty()) f.moveFileTo (f.getSiblingFile (n + ".json"));
+                    safe->refreshRhythms();
+                }
+            }), true);
+        }
+    });
 }
 
 void StyleBrowser::paint (juce::Graphics& g)
@@ -1086,6 +1162,33 @@ void StyleBrowser::paint (juce::Graphics& g)
         g.drawText (ac::categoryName (c), juce::Rectangle<float> (ir.getX() + 2.0f, 40.0f, ir.getWidth(), 16.0f), juce::Justification::centredLeft);
         g.setFont (Fonts::silkMed (11.0f, 0.1f));
         g.setColour (Pal::silkLo);
+    }
+    // MY RHYTHMS: your saved rhythms (put any of them on the vocal that's loaded now).
+    {
+        const auto hr = rhythmRect (0);
+        g.setFont (Fonts::silkBold (13.0f, 0.22f));
+        g.setColour (Pal::silkMid);
+        g.drawText ("MY RHYTHMS", juce::Rectangle<float> (hr.getX() + 2.0f, 40.0f, hr.getWidth(), 16.0f), juce::Justification::centredLeft);
+        pill (g, hr.reduced (0.0f, 3.0f), "+ SAVE THIS ONE", hover == saveItem);
+        for (int i = 0; i < juce::jmin (rhythms.size(), maxRhythmRows); ++i)
+        {
+            const auto rr = rhythmRect (i + 1);
+            const bool more = i == maxRhythmRows - 1 && rhythms.size() > maxRhythmRows;
+            const bool hot = hover == (more ? moreItem : rhythmBase + i);
+            g.setColour (Pal::accent.withAlpha (hot ? 0.12f : 0.05f));
+            g.fillRoundedRectangle (rr, 4.0f);
+            g.setColour (Pal::accent.withAlpha (hot ? 0.6f : 0.18f));
+            g.drawRoundedRectangle (rr.reduced (0.5f), 4.0f, 1.0f);
+            g.setFont (Fonts::led (12.0f, 0.04f));
+            glowText (g, more ? "MORE (" + juce::String (rhythms.size() - maxRhythmRows + 1) + ")..." : rhythms[i].getFileNameWithoutExtension().toUpperCase(),
+                      rr.reduced (8.0f, 0.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (hot ? 1.0f : 0.85f));
+        }
+        if (rhythms.isEmpty())
+        {
+            g.setFont (Fonts::silkMed (11.0f, 0.06f));
+            g.setColour (Pal::silkLo);
+            g.drawFittedText ("Found a rhythm you like? Save it, then use it on any vocal.", rhythmRect (1).withHeight (60.0f).toNearestInt(), juce::Justification::topLeft, 3);
+        }
     }
     for (int s = 0; s < ac::numStyles; ++s)
     {
@@ -1114,7 +1217,31 @@ void StyleBrowser::mouseMove (const juce::MouseEvent& e)
 void StyleBrowser::mouseDown (const juce::MouseEvent& e)
 {
     const int h = itemAt (e.position);
-    if (h >= 0) { if (onPick) onPick (h); }
+    if (h == saveItem)
+    {
+        auto* w = new juce::AlertWindow ("Save this rhythm", "Name it (it works on any vocal):", juce::MessageBoxIconType::NoIcon);
+        w->addTextEditor ("name", "Rhythm " + juce::String (rhythms.size() + 1));
+        w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        juce::Component::SafePointer<StyleBrowser> safe (this);
+        w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, w] (int res)
+        {
+            if (res != 1 || safe == nullptr) return;
+            juce::String err;
+            const bool ok = safe->proc.saveRhythm (w->getTextEditorContents ("name"), err);
+            if (safe->onMessage) safe->onMessage (ok ? juce::String ("RHYTHM SAVED") : err, ! ok);
+            safe->refreshRhythms();
+        }), true);
+    }
+    else if (h == moreItem)
+    {
+        juce::PopupMenu m;
+        for (int i = 0; i < rhythms.size(); ++i) m.addItem (i + 1, rhythms[i].getFileNameWithoutExtension());
+        juce::Component::SafePointer<StyleBrowser> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe] (int r) { if (safe != nullptr && r > 0) safe->loadRhythm (r - 1); });
+    }
+    else if (h >= rhythmBase) { if (e.mods.isPopupMenu()) rhythmMenu (h - rhythmBase); else loadRhythm (h - rhythmBase); }
+    else if (h >= 0) { if (onPick) onPick (h); }
     else if (h == -1) { if (onClose) onClose(); }
 }
 
@@ -1299,11 +1426,10 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     prevStyle.onClick = [this] { stepStyle (-1); };
     nextStyle.onClick = [this] { stepStyle (1); };
     styleScreen.onClick = [this] { showBrowser (! browser.isVisible()); };
+    browser.onMessage = [this] (const juce::String& m, bool err) { flash (m, err); };
     browser.onPick = [this] (int st)
     {
         proc.pushUndoNow();
-        auto* prm = proc.apvts.getParameter ("style");
-        prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) st)); prm->endChangeGesture();
         pickStyle (st);
         showBrowser (false);
     };
@@ -1323,7 +1449,25 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     undoButton.onClick = [this] { closeChop(); if (proc.undo()) flash ("UNDONE"); };
     redoButton.onClick = [this] { closeChop(); if (proc.redo()) flash ("REDONE"); };
     setWantsKeyboardFocus (true);
-    sizeKeys.onPick = [this] (int) { closeChop(); proc.regenerateIfNeeded(); };
+    sizeKeys.onPick = [this] (int v) { closeChop(); proc.setSizeByHand (v); };   // stays when you change style
+    sizeFollow.getProperties().set ("pill", true);
+    sizeFollow.setButtonText ("HELD: USE STYLE'S");
+    sizeFollow.setTooltip ("CHOP SIZE stays as you set it when you change style. Click to let each style set it again.");
+    sizeFollow.onClick = [this] { proc.pushUndoNow(); proc.followStyleSize(); };
+    addChildComponent (sizeFollow);
+    for (auto* b : { &slicesButton, &rhythmButton }) { b->getProperties().set ("pill", true); addAndMakeVisible (b); }
+    slicesButton.setTooltip ("New slices, same rhythm: keeps every step, length, repeat and pitch");
+    rhythmButton.setTooltip ("New rhythm, same slices");
+    slicesButton.onClick = [this]
+    {
+        if (! proc.getSnapshot()->hasAudio()) { flash ("LOAD A VOCAL FIRST", true); return; }
+        closeChop(); proc.swapSlices(); flash ("NEW SLICES, SAME RHYTHM");
+    };
+    rhythmButton.onClick = [this]
+    {
+        if (! proc.getSnapshot()->hasAudio()) { flash ("LOAD A VOCAL FIRST", true); return; }
+        closeChop(); proc.newRhythm(); flash ("NEW RHYTHM, SAME SLICES");
+    };
 
     chopButton.getProperties().set ("lit", true);
     chopButton.setTooltip ("New random chop pattern in this style");
@@ -1413,7 +1557,7 @@ void AutoChopAudioProcessorEditor::resized()
     loadButton.setBounds (856, 36, W - padX - 856, 54);
 
     display.setBounds (padX, 122, W - 2 * padX, 214);
-    browser.setBounds (padX, 122, W - 2 * padX, 304);
+    browser.setBounds (padX, 122, W - 2 * padX, 312);
 
     secStyle = { padX, 352, W - 2 * padX, 80 };
     prevStyle.setBounds (padX + 80, 360, 40, 50);
@@ -1423,6 +1567,9 @@ void AutoChopAudioProcessorEditor::resized()
     barKeys.setBounds (padX + 580, 360, 108, 50);
     chopButton.setBounds (padX + 698, 360, 96, 50);
     undoButton.setBounds (padX + 802, 360, 53, 50);
+    sizeFollow.setBounds (sizeKeys.getX() - 6, 412, sizeKeys.getWidth() + 12, 17);
+    slicesButton.setBounds (chopButton.getX() - 6, 412, 52, 17);
+    rhythmButton.setBounds (chopButton.getRight() - 46, 412, 52, 17);
     redoButton.setBounds (W - padX - 53, 360, 53, 50);
 
     secSound = { padX, 452, 672, 160 };
@@ -1489,12 +1636,11 @@ void AutoChopAudioProcessorEditor::renderBackground()
     {
         const auto kb = styleScreen.getBounds();
         g.drawText ("CLICK THE SCREEN FOR ALL " + juce::String (ac::numStyles) + " STYLES", kb.getX(), kb.getBottom() + 6, kb.getWidth(), 14, juce::Justification::centred);
-        const auto zb = sizeKeys.getBounds();
-        g.drawText ("CHOP SIZE", zb.getX() - 6, zb.getBottom() + 4, zb.getWidth() + 12, 14, juce::Justification::centred);
+        // (CHOP SIZE caption: drawn in paint, it swaps with the HELD pill)
         const auto bb = barKeys.getBounds();
         g.drawText ("BARS", bb.getX(), bb.getBottom() + 4, bb.getWidth(), 14, juce::Justification::centred);
         const auto cb = chopButton.getBounds();
-        g.drawText ("NEW PATTERN", cb.getX() - 10, cb.getBottom() + 4, cb.getWidth() + 20, 14, juce::Justification::centred);
+        juce::ignoreUnused (cb);   // (SLICES / RHYTHM pills sit under CHOP)
         const auto ub = undoButton.getBounds().getUnion (redoButton.getBounds());
         g.drawText ("UNDO / REDO", ub.getX(), ub.getBottom() + 4, ub.getWidth(), 14, juce::Justification::centred);
     }
@@ -1517,15 +1663,8 @@ void AutoChopAudioProcessorEditor::updateLicence()
 
 void AutoChopAudioProcessorEditor::pickStyle (int s)
 {
-    // A style also sets SWING, SPACE and MOVE to suit it (the dials stay free to move after).
-    for (auto [id, v] : { std::pair<const char*, float> { "swing", ac::styleSwing (s) }, { "space", ac::styleSpace (s) }, { "move", ac::styleMove (s) }, { "size", (float) ac::styleSize (s) } })
-    {
-        auto* prm = proc.apvts.getParameter (id);
-        prm->beginChangeGesture();
-        prm->setValueNotifyingHost (prm->convertTo0to1 (v));
-        prm->endChangeGesture();
-    }
-    proc.regenerateIfNeeded();
+    // A style sets its SWING, SPACE and MOVE (part of its sound), and CHOP SIZE unless you set that yourself.
+    proc.pickStyle (s);
 }
 
 bool AutoChopAudioProcessorEditor::keyPressed (const juce::KeyPress& k)
@@ -1544,10 +1683,7 @@ void AutoChopAudioProcessorEditor::stepStyle (int delta)
 {
     proc.pushUndoNow();
     const int cur = juce::jlimit (0, ac::numStyles - 1, (int) proc.apvts.getRawParameterValue ("style")->load());
-    const int next = ac::styleAtBrowseIndex ((ac::browseIndexOf (cur) + delta + ac::numStyles) % ac::numStyles);
-    auto* prm = proc.apvts.getParameter ("style");
-    prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) next)); prm->endChangeGesture();
-    pickStyle (next);
+    pickStyle (ac::styleAtBrowseIndex ((ac::browseIndexOf (cur) + delta + ac::numStyles) % ac::numStyles));
 }
 
 void AutoChopAudioProcessorEditor::openChop()
@@ -1710,6 +1846,7 @@ void AutoChopAudioProcessorEditor::timerCallback()
     const auto s = proc.getSnapshot();
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
+    if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaint (sizeFollow.getBounds().expanded (4)); }
     if (undoButton.isEnabled() != proc.canUndo()) undoButton.setEnabled (proc.canUndo());   // greyed out when there's nothing to undo
     if (redoButton.isEnabled() != proc.canRedo()) redoButton.setEnabled (proc.canRedo());
     const int gs = proc.grabState.load();
@@ -1799,6 +1936,13 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
     };
     const bool on = proc.unlocked.load();
     title ({ padX, 375, 80, 20 }, "STYLE", on);
+    if (! sizeFollow.isVisible())
+    {
+        const auto zb = sizeKeys.getBounds();
+        g.setFont (Fonts::silkMed (11.0f, 0.1f));
+        g.setColour (Pal::silkLo);
+        g.drawText ("CHOP SIZE", zb.getX() - 6, zb.getBottom() + 4, zb.getWidth() + 12, 14, juce::Justification::centred);
+    }
     if (! chopPanel.isVisible()) title (secSound, "SOUND", on);
     title (secSync, "TEMPO SYNC", on);
     title (secExport, "EXPORT", on);

@@ -119,10 +119,18 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     std::function<void (int style)> onPick;
     std::function<void()> onClose;
+    std::function<void (const juce::String&, bool)> onMessage;
+    void refreshRhythms() { rhythms = proc.rhythmFiles(); repaint(); }
+    void visibilityChanged() override { if (isVisible()) refreshRhythms(); }
 private:
+    static constexpr int saveItem = 999, rhythmBase = 1000, moreItem = 998, maxRhythmRows = 7;
     juce::Rectangle<float> itemRect (int style) const;
+    juce::Rectangle<float> rhythmRect (int row) const;   // MY RHYTHMS column, row 0 = SAVE
     juce::Rectangle<float> closeRect() const;
-    int itemAt (juce::Point<float>) const;   // style, -1 close, -2 nothing
+    int itemAt (juce::Point<float>) const;   // style, -1 close, -2 nothing, saveItem, rhythmBase + i, moreItem
+    void loadRhythm (int i);
+    void rhythmMenu (int i);
+    juce::Array<juce::File> rhythms;
     AutoChopAudioProcessor& proc;
     int hover = -2;
 };
@@ -217,7 +225,8 @@ private:
 
     SegmentControl barKeys, syncKeys, sizeKeys;
     juce::TextButton loadButton { "LOAD" }, chopButton { "CHOP" }, saveButton { "SAVE WAV" },
-                     bpmDown { "-" }, bpmUp { "+" }, grabButton { "RECORD" }, undoButton { "UNDO" }, redoButton { "REDO" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
+                     bpmDown { "-" }, bpmUp { "+" }, grabButton { "RECORD" }, undoButton { "UNDO" }, redoButton { "REDO" }, sizeFollow,
+                     slicesButton { "SLICES" }, rhythmButton { "RHYTHM" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
     ChopDisplay display;
     StyleScreen styleScreen;
     StyleBrowser browser;

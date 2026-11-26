@@ -27,6 +27,7 @@ void ChopEngine::reset()
     anchorValid = false; wasPlaying = false; sinceAnchor = 0;
     sMix = 1.0f; sSpace = 0.0f; sCut = 0.0f;
     totalSamples = 0; currentEvent = -1; voiceCounter = 0;
+    lastSnap = nullptr; lastHash = 0;
 }
 
 float ChopEngine::read (const juce::AudioBuffer<float>& b, int ch, double pos)
@@ -68,10 +69,14 @@ void ChopEngine::audition (const Snapshot* snap, const EngineParams& p, int slic
     startVoiceFor (*snap, q, e, 0, 1, e.len, juce::jlimit (20.0, 400.0, bpm));
 }
 
-void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks)
+void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks,
+                                juce::int64 elapsed)
 {
     const auto& sl = s.slices[(size_t) juce::jlimit (0, (int) s.slices.size() - 1, e.slice)];
-    const bool useStretch = p.sync == syncStretch && s.stretched != nullptr && std::abs (s.stretchedBpm - bpm) < 0.05;
+    // STRETCH uses the time-stretched loop; while it's being rebuilt for a new tempo (tempo change, duplicated
+    // track, new sample) it uses the nearest one, sped up / slowed down to the exact tempo, or the original
+    // at vari-speed. Never the original at its own speed: that's what put chops out of time (1.3.0).
+    const bool useStretch = p.sync == syncStretch && s.stretched != nullptr && s.stretchedBpm > 0.0 && std::abs (s.stretchedBpm - bpm) < 3.0;
     AudioData* d = useStretch ? s.stretched.get() : s.source.get();
     const double f = useStretch ? (double) d->buf.getNumSamples() / (double) s.source->buf.getNumSamples() : 1.0;
 
@@ -92,7 +97,8 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
     v->a = sl.start * f; v->b = juce::jmax (v->a + 2.0, sl.end * f);
     v->dir = e.reverse ? -1 : 1;
     double rate = d->rate / sr;
-    if (p.sync == syncVari) rate *= bpm / juce::jmax (1.0, s.loopBpm);
+    if (useStretch) { if (s.stretchedBpm != bpm) rate *= bpm / s.stretchedBpm; }
+    else if (p.sync == syncVari || p.sync == syncStretch) rate *= bpm / juce::jmax (1.0, s.loopBpm);
     rate *= std::pow (2.0, (e.semis + (double) p.pitch + p.transpose) / 12.0);
     v->rate = juce::jlimit (0.05, 16.0, rate);
     // OFFSET: start part-way into the slice (a gated vowel carries on). Wraps if the slice is shorter.
@@ -163,6 +169,93 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
         v->gR = juce::jmin (1.0f, juce::MathConstants<float>::sqrt2 * std::sin (th));
     }
     v->age = ++voiceCounter;
+    v->startBeat = nextStartBeat; v->sig = chopSig (e, rep, run, gateTicks, ringTicks);
+    nextStartBeat = -1.0;
+    if (elapsed > 0)   // catch-up: already this far into the chop
+    {
+        v->gateLeft -= elapsed;
+        v->pos += (double) elapsed * v->rate * v->dir;
+        v->gaterPos = std::fmod ((double) elapsed, juce::jmax (1.0, v->gaterPeriod));
+        if (v->gateLeft <= 0 || v->pos >= v->b - 1.0 || v->pos <= v->a) v->active = false;
+    }
+}
+
+juce::uint64 ChopEngine::chopSig (const Event& e, int rep, int run, int gateTicks, int ringTicks)
+{
+    juce::uint64 h = 1469598103934665603ull;
+    for (juce::int64 x : { (juce::int64) e.slice, (juce::int64) e.semis, (juce::int64) e.reverse, (juce::int64) e.len, (juce::int64) e.level, (juce::int64) e.pan,
+                           (juce::int64) e.roll, (juce::int64) e.offset, (juce::int64) rep, (juce::int64) run, (juce::int64) gateTicks, (juce::int64) ringTicks })
+        h = (h ^ (juce::uint64) x) * 1099511628211ull;
+    return h;
+}
+
+juce::uint64 ChopEngine::patternHash (const Snapshot& s)
+{
+    juce::uint64 h = 1469598103934665603ull;
+    auto mix = [&h] (juce::int64 x) { h = (h ^ (juce::uint64) x) * 1099511628211ull; };
+    mix ((juce::int64) (juce::pointer_sized_int) s.source.get());
+    mix (s.pattern.bars);
+    for (auto& e : s.pattern.events) { mix (e.tick); mix (e.len); mix (e.slice); mix (e.semis); mix (e.reverse); mix (e.level); mix (e.pan); mix (e.roll); mix (e.offset); }
+    for (auto& x : s.slices) { mix (x.start); mix (x.end); }
+    return h;
+}
+
+void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, double bpm, bool chokeOthers)
+{
+    const auto& ev = s.pattern.events;
+    const double loopBeats = s.pattern.bars * 4.0, bps = bpm / (60.0 * sr);
+    const float fd = juce::jlimit (0.0f, 1.0f, p.fade / 100.0f);
+    const double g = juce::jlimit (0.05, 1.0, p.gate / 100.0);
+    int best = -1, bestSub = 0, bestN = 1; double bestStart = -1e30;
+    for (double c = std::floor (now / loopBeats) - 1.0; c <= std::floor (now / loopBeats); c += 1.0)
+        for (int k = 0; k < (int) ev.size(); ++k)
+        {
+            const auto& x = ev[(size_t) k];
+            const int rt = rollTicks (x.roll);
+            const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;
+            for (int sub = 0; sub < nsub; ++sub)
+            {
+                const double eb = c * loopBeats + tickToBeats (x.tick + sub * rt, p.swing);
+                if (eb >= now - 1.0e-9 || eb <= bestStart) continue;   // only chops that started before now (the rest fire normally)
+                if (eb < -1.0e-9) continue;                              // nothing plays before the song's start
+                double dur;
+                if (nsub > 1) dur = rt / (double) ticksPerBeat * g;
+                else
+                {
+                    const int next = k + 1 < (int) ev.size() ? ev[(size_t) k + 1].tick : s.pattern.lengthTicks() + ev[0].tick;
+                    dur = x.len / (double) ticksPerBeat * g;
+                    if (fd > 0.0f) dur += fd * juce::jmax (0.0, (next - x.tick) / (double) ticksPerBeat - dur);
+                }
+                if (now < eb + dur) { best = k; bestSub = sub; bestN = nsub; bestStart = eb; }
+                else if (eb > bestStart) { best = -1; bestStart = eb; }   // a later chop that already ended: nothing should be sounding
+            }
+        }
+    // The chop that should be sounding is already sounding (an edit somewhere else): leave it alone.
+    if (best >= 0)
+    {
+        const auto& e = ev[(size_t) best];
+        const int next = best + 1 < (int) ev.size() ? ev[(size_t) best + 1].tick : s.pattern.lengthTicks() + ev[0].tick;
+        const auto sig = bestN > 1 ? chopSig (e, bestSub, bestN, rollTicks (e.roll), 0) : chopSig (e, e.rep, e.run, e.len, next - e.tick);
+        for (auto& v : voices)
+            if (v.active && ! v.releasing && std::abs (v.startBeat - bestStart) < 1.0e-6 && v.sig == sig)
+                return;
+    }
+    if (chokeOthers)
+        for (auto& v : voices)
+            if (v.active && (! v.releasing || v.relStep < v.chokeStep)) { v.releasing = true; v.relStep = v.chokeStep; }
+    if (best < 0) return;
+    // The chop started on the first sample at / after its beat: count whole samples from there (as if it had played).
+    const auto elapsed = (juce::int64) std::floor ((now - bestStart) / bps + 1.0e-6);
+    if (elapsed <= 0) return;
+    const auto& e = ev[(size_t) best];
+    nextStartBeat = bestStart;
+    if (bestN > 1) startVoiceFor (s, p, e, bestSub, bestN, rollTicks (e.roll), bpm, 0, elapsed);
+    else
+    {
+        const int next = best + 1 < (int) ev.size() ? ev[(size_t) best + 1].tick : s.pattern.lengthTicks() + ev[0].tick;
+        startVoiceFor (s, p, e, e.rep, e.run, e.len, bpm, next - e.tick, elapsed);
+    }
+    currentEvent = best;
 }
 
 void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L, float* R, int from, int to, double bpm)
@@ -174,7 +267,7 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
     double loopLen = 0.0;
     if (loopOn)
     {
-        const bool useStretch = p.sync == syncStretch && s->stretched != nullptr && std::abs (s->stretchedBpm - bpm) < 0.05;
+        const bool useStretch = p.sync == syncStretch && s->stretched != nullptr && s->stretchedBpm > 0.0 && std::abs (s->stretchedBpm - bpm) < 3.0;
         loopData = useStretch ? s->stretched.get() : s->source.get();
         loopLen = loopData->buf.getNumSamples();
     }
@@ -298,11 +391,18 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
         else
         {
             const double predicted = anchorPpq + (double) sinceAnchor * bps;
-            if (! anchorValid || ! wasPlaying || std::abs (bpm - anchorBpm) > 1.0e-9 || std::abs (chunkPpq - predicted) > 1.5 * bps)
+            const bool jumped = ! anchorValid || ! wasPlaying || std::abs (chunkPpq - predicted) > 1.5 * bps;
+            if (jumped || std::abs (bpm - anchorBpm) > 1.0e-9)
             {
                 anchorValid = true; anchorPpq = chunkPpq; anchorBpm = bpm; sinceAnchor = 0;
             }
             wasPlaying = true;
+            // Pattern / slices changed (CHOP, style, size, edits, UNDO...) or the song jumped / started mid-chop:
+            // pick up the chop that belongs at this exact point of the bar.
+            const auto h = patternHash (*snap);   // cheap (a pass over the events + slices)
+            const bool changed = lastSnap != nullptr && h != lastHash;
+            lastSnap = snap; lastHash = h;
+            if (jumped || changed) catchUp (*snap, p, chunkPpq, bpm, true);
 
             // Which events start in this chunk? Sample k fires when ppq(k) first reaches the event.
             const auto& ev = snap->pattern.events;
@@ -335,6 +435,11 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
             {
                 renderSpan (snap, p, l, r, cur, trig[(size_t) t].at, bpm);
                 cur = trig[(size_t) t].at;
+                {
+                    const auto& x = snap->pattern.events[(size_t) trig[(size_t) t].event];
+                    const double cyc = std::floor ((anchorPpq + (double) (sinceAnchor + cur) * bps + 1.0e-9) / loopBeats);
+                    nextStartBeat = cyc * loopBeats + tickToBeats (x.tick + trig[(size_t) t].sub * rollTicks (x.roll), p.swing);
+                }
                 startVoice (*snap, p, trig[(size_t) t].event, trig[(size_t) t].sub, trig[(size_t) t].nsub, bpm);
             }
             renderSpan (snap, p, l, r, cur, m, bpm);

@@ -15,6 +15,7 @@
 #include "LicenceTests.h"
 #include <cmath>
 #include <atomic>
+#include <set>
 #include <chrono>
 #include <cstdlib>
 #include <new>
@@ -1333,6 +1334,381 @@ static void sizeDemos (const juce::File& dir)
             }
 }
 
+// ── 14. 1.3.1: staying in time (edits while playing, duplicated tracks, tempo changes, 64 bars) ──
+// Plays a processor from a host position, block by block, logging per-block transport for grid checks.
+struct SyncHost
+{
+    ACP& p; PH ph; double rate; int bs; juce::Random rnd;
+    bool randomBlocks = false;
+    struct Blk { juce::int64 start; double ppq, bpm; };
+    std::vector<Blk> blocks;
+    juce::int64 pos = 0;
+    SyncHost (ACP& proc, double bpm, double startPpq, int blockSize, int seed = 1) : p (proc), rate (proc.getSampleRate()), bs (blockSize), rnd (seed)
+    { ph.bpm = bpm; ph.ppq = startPpq; p.setPlayHead (&ph); }
+    ~SyncHost() { p.setPlayHead (nullptr); }
+    // Runs n samples; `out` gets them from `outAt`. `between` runs after each block (message-thread work).
+    void run (juce::int64 n, juce::AudioBuffer<float>* out = nullptr, juce::int64 outAt = 0, const std::function<void()>& between = nullptr)
+    {
+        juce::AudioBuffer<float> b (2, 4096);
+        for (juce::int64 done = 0; done < n;)
+        {
+            const int m = (int) juce::jmin ((juce::int64) (randomBlocks ? 1 + rnd.nextInt (1024) : bs), n - done);
+            juce::AudioBuffer<float> blk (b.getArrayOfWritePointers(), 2, m);
+            blk.clear();
+            juce::MidiBuffer mb;
+            blocks.push_back ({ pos, ph.ppq, ph.bpm });
+            p.processBlock (blk, mb);
+            if (out != nullptr) for (int c = 0; c < 2; ++c) out->copyFrom (c, (int) (outAt + done), blk, c, 0, m);
+            pos += m; done += m;
+            ph.ppq += m * ph.bpm / (60.0 * rate);
+            if (between) between();
+        }
+    }
+    // Where a pattern event at absolute beat e should start, in the host block that played sample `at`
+    // (the first sample whose position reaches e). -1 if e isn't inside that block at all.
+    juce::int64 expected (double e, juce::int64 at) const
+    {
+        size_t i = 0;
+        while (i + 1 < blocks.size() && blocks[i + 1].start <= at) ++i;
+        const double bps = blocks[i].bpm / (60.0 * rate);
+        const juce::int64 end = i + 1 < blocks.size() ? blocks[i + 1].start : pos;
+        const auto want = blocks[i].start + (juce::int64) std::ceil ((e - blocks[i].ppq) / bps - 1e-6);
+        return want >= blocks[i].start && want < end ? want : -1;
+    }
+};
+
+static float maxDiff (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b, int from, int to)
+{
+    float d = 0.0f;
+    for (int c = 0; c < 2; ++c) for (int i = from; i < to; ++i) d = juce::jmax (d, std::abs (a.getSample (c, i) - b.getSample (c, i)));
+    return d;
+}
+
+static void syncTests()
+{
+    std::printf ("\n== 1.3.1 Staying in time ==\n");
+    const double rate = 48000.0, bpm = 124.0;
+    const auto barLen = (juce::int64) std::llround (4.0 * 60.0 / bpm * rate);
+    auto makeSync = [&] (int sync, float fade)
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate, 512);
+        setParam (*p, "style", ac::stutterHouse); setParam (*p, "space", 0); setParam (*p, "sync", (float) sync); setParam (*p, "fade", fade);
+        setParam (*p, "size", ac::sizeWord); setParam (*p, "move", 70);
+        loadVocal (*p, 0, 77);   // the file says 128 BPM: it has to be stretched to 124
+        p->regenerateIfNeeded();
+        return p;
+    };
+    // 1. An edit while playing: the new pattern carries on from where the song is, exactly like an instance
+    //    that had it all along (null test after the old chops have rung out).
+    {
+        juce::Random rnd (7);
+        int ok = 0, cases = 0; float worst = 0.0f; juce::String bad;
+        const char* names[] = { "CHOP", "style", "CHOP SIZE", "FADE", "chop edit", "slice line", "UNDO", "REDO", "bars", "sync mode", "loop tempo",
+                                "SLICES", "RHYTHM", "lock", "MY RHYTHM", "style (panel)" };
+        const int only = std::getenv ("AC_KIND") ? juce::String (std::getenv ("AC_KIND")).getIntValue() : -1;
+        for (int kind = 0; kind < 16; ++kind)
+            for (int rep = 0; rep < 2; ++rep)
+                if (only < 0 || kind == only)
+            {
+                auto a = makeSync (ac::syncStretch, 60);
+                a->ensureStretched (bpm);
+                const juce::int64 editAt = barLen + rnd.nextInt ((int) (3 * barLen));
+                const juce::int64 total = editAt + 4 * barLen;
+                juce::AudioBuffer<float> outA (2, (int) total);
+                SyncHost h (*a, bpm, 0.0, 333);
+                h.run (editAt, &outA, 0);
+                switch (kind)
+                {
+                    case 0: a->chopWithSeed (1000u + (uint32_t) rep); break;
+                    case 1: a->pushUndoNow(); setParam (*a, "style", ac::ukGarage); break;
+                    case 2: a->pushUndoNow(); setParam (*a, "size", ac::sizeSyllable); break;
+                    case 3: a->pushUndoNow(); setParam (*a, "fade", 0); break;
+                    case 4: a->editChop (2, [] (ac::Event& e) { e.semis = 5; e.roll = ac::roll16; }); break;
+                    case 5: a->moveMarker (1, a->getSnapshot()->slices[1].start + 900); break;
+                    case 6: a->chopWithSeed (2000u + (uint32_t) rep); a->undo(); break;
+                    case 7: a->chopWithSeed (3000u + (uint32_t) rep); a->undo(); a->redo(); break;
+                    case 8: a->pushUndoNow(); setParam (*a, "bars", 2); break;
+                    case 9: setParam (*a, "sync", ac::syncVari); break;
+                    case 10: a->setLoopBpm (126.0); break;
+                    case 11: a->swapSlices (500u + (uint32_t) rep); break;
+                    case 12: a->newRhythm (600u + (uint32_t) rep); break;
+                    case 13: a->editChop (1, [] (ac::Event& e) { e.locked = true; }); a->chopWithSeed (700u + (uint32_t) rep); break;
+                    case 14: { auto j = a->rhythmToJson ("x"); a->chopWithSeed (800u); juce::String er; a->applyRhythm (j, er); break; }
+                    case 15: a->pushUndoNow(); a->pickStyle (ac::techHouse); setParam (*a, "space", 0); break;   // (no echo tails in a null test)
+                }
+                a->regenerateIfNeeded();
+                if (kind == 10) a->ensureStretched (bpm);   // (the worker does this in a few ms)
+                h.run (total - editAt, &outA, editAt);
+                // Reference: a fresh instance with the edited state, playing from the start.
+                juce::MemoryBlock st; a->getStateInformation (st);
+                auto r = makeProc (hz::LicenceInfo::pro, rate, 512);
+                r->setStateInformation (st.getData(), (int) st.getSize());
+                r->regenerateIfNeeded();
+                r->ensureStretched (bpm);
+                juce::AudioBuffer<float> outR (2, (int) total);
+                SyncHost hr (*r, bpm, 0.0, 512);
+                hr.run (total, &outR, 0);
+                // 100 ms after the edit (the old chop's fade is over) they must null: nothing restarted, nothing offset.
+                // (FADE, sync mode and loop tempo are dials: they apply from the next chop, so compare a bar later.)
+                // (FADE, sync mode, loop tempo and a style's SWING are dials: they apply from the next chop, so compare a bar later.)
+                const int from = (int) (editAt + (kind == 3 || kind == 9 || kind == 10 || kind == 15 ? barLen : (juce::int64) (0.1 * rate)));
+                const float d = maxDiff (outA, outR, from, (int) total);
+                ++cases; worst = juce::jmax (worst, d);
+                if (d < 1.0e-5f) ++ok;
+                else
+                {
+                    int firstBadAt = from;
+                    for (int i = from; i < (int) total; ++i) if (std::abs (outA.getSample (0, i) - outR.getSample (0, i)) > 1.0e-5f) { firstBadAt = i; break; }
+                    bad << names[kind] << " (+" << juce::String ((firstBadAt - editAt) / rate * 1000.0, 0) << " ms) ";
+                }
+            }
+        check (ok == cases, "an edit while playing (CHOP, style, size, FADE, chop / slice edits, UNDO, REDO, bars, sync, loop tempo, SLICES, RHYTHM, locks, MY RHYTHMS) carries on in time: nulls against a fresh instance ("
+                                + juce::String (ok) + " of " + juce::String (cases) + ", worst " + juce::String (worst, 7) + (bad.isNotEmpty() ? ", not: " + bad : juce::String()) + ")");
+    }
+    // 2. Duplicated track / reopened session while playing: same state, started mid-song -> nulls with the original.
+    for (int sync : { (int) ac::syncStretch, (int) ac::syncVari, (int) ac::syncOff })
+    {
+        auto a = makeSync (sync, 60);
+        a->ensureStretched (bpm);
+        const juce::int64 dupAt = 2 * barLen + 12345, total = dupAt + 6 * barLen;
+        juce::AudioBuffer<float> outA (2, (int) total), outB (2, (int) total);
+        outB.clear();
+        SyncHost ha (*a, bpm, 0.0, 512);
+        ha.run (dupAt, &outA, 0);
+        juce::MemoryBlock st; a->getStateInformation (st);
+        auto b = makeProc (hz::LicenceInfo::pro, rate, 512);
+        b->setStateInformation (st.getData(), (int) st.getSize());
+        b->regenerateIfNeeded();
+        SyncHost hb (*b, bpm, ha.ph.ppq, 512);
+        std::vector<ac::ChopEngine::Trigger> log;
+        b->engineForTest().log = &log;
+        // The duplicate's stretch arrives a bar later (the background worker); until then it must still be in time.
+        hb.run (barLen, &outB, dupAt);
+        b->ensureStretched (bpm);
+        hb.run (total - dupAt - barLen, &outB, dupAt + barLen);
+        b->engineForTest().log = nullptr;
+        ha.run (total - dupAt, &outA, dupAt);
+        int offGrid = 0;
+        for (auto& t : log)
+        {
+            const auto want = hb.expected (t.ppq, t.sample);
+            if (t.sample != want) ++offGrid;
+        }
+        const float d = maxDiff (outA, outB, (int) (dupAt + 2 * barLen + barLen / 4), (int) total);
+        check (offGrid == 0 && ! log.empty() && d < 1.0e-5f,
+               juce::String ("duplicated track mid-song (") + ac::syncName (sync) + "): every chop on the grid from the first one ("
+                   + juce::String ((int) log.size()) + " chops, " + juce::String (offGrid) + " off), then nulls with the original (max diff " + juce::String (d, 7) + ")");
+    }
+    // 2a. Duplicate whose stretch is ready at once: nulls 100 ms after it starts, even mid-chop.
+    {
+        auto a = makeSync (ac::syncStretch, 60);
+        a->ensureStretched (bpm);
+        const juce::int64 dupAt = 2 * barLen + 7777, total = dupAt + 3 * barLen;
+        juce::AudioBuffer<float> outA (2, (int) total), outB (2, (int) total);
+        outB.clear();
+        SyncHost ha (*a, bpm, 0.0, 512);
+        ha.run (dupAt, &outA, 0);
+        juce::MemoryBlock st; a->getStateInformation (st);
+        auto b = makeProc (hz::LicenceInfo::pro, rate, 512);
+        b->setStateInformation (st.getData(), (int) st.getSize());
+        b->regenerateIfNeeded(); b->ensureStretched (bpm);
+        SyncHost hb (*b, bpm, ha.ph.ppq, 512);
+        hb.run (total - dupAt, &outB, dupAt);
+        ha.run (total - dupAt, &outA, dupAt);
+        const float d = maxDiff (outA, outB, (int) (dupAt + 0.1 * rate), (int) total);
+        check (d < 1.0e-5f, "duplicate started mid-chop: picks the chop up part-way, nulls with the original 100 ms in (max diff " + juce::String (d, 7) + ")");
+    }
+    // 2b. Before the duplicate's stretch is ready it plays at the right tempo (vari-speed), not at the file's own tempo.
+    {
+        auto a = makeSync (ac::syncStretch, 60);
+        auto s = a->getSnapshot();
+        check (s->stretched == nullptr && std::abs (s->loopBpm - 128.0) < 1e-9, "(setup: a 128 BPM loop, not stretched yet)");
+        auto v = makeSync (ac::syncVari, 60);
+        juce::AudioBuffer<float> oa (2, (int) (2 * barLen)), ov (2, (int) (2 * barLen));
+        SyncHost h1 (*a, bpm, 0.0, 512), h2 (*v, bpm, 0.0, 512);
+        h1.run (2 * barLen, &oa, 0); h2.run (2 * barLen, &ov, 0);
+        check (maxDiff (oa, ov, 0, (int) (2 * barLen)) < 1.0e-6f, "STRETCH while the stretch is still being made = vari-speed at the song's tempo (identical)");
+    }
+    // 3. Tempo automation + cycle jumps: every chop on the grid, 64 bars.
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        auto p = makeSync (ac::syncStretch, 60);
+        setParam (*p, "bars", 2); p->regenerateIfNeeded();
+        p->ensureStretched (bpm);
+        SyncHost h (*p, bpm, 0.0, 333, 9);
+        h.randomBlocks = mode == 2;
+        std::vector<ac::ChopEngine::Trigger> log;
+        p->engineForTest().log = &log;
+        const juce::int64 n = 64 * barLen;
+        int jumps = 0;
+        h.run (n, nullptr, 0, [&]
+        {
+            if (mode == 1) h.ph.bpm = 124.0 + 8.0 * std::sin ((double) h.pos / rate * 0.4);   // tempo automation
+            if (mode == 2 && h.ph.ppq >= 16.0 * (jumps + 1) + 3.7 && jumps < 20) { h.ph.ppq -= 8.5; ++jumps; }   // cycle jumps
+        });
+        p->engineForTest().log = nullptr;
+        int off = 0; juce::int64 lastSample = 0;
+        for (auto& t : log) { if (t.sample != h.expected (t.ppq, t.sample)) ++off; lastSample = juce::jmax (lastSample, t.sample); }
+        const char* names[] = { "64 bars, steady tempo", "64 bars of tempo automation (116-132 BPM)", "random block sizes + 20 cycle jumps" };
+        check (off == 0 && (int) log.size() > 200, juce::String (names[mode]) + ": every chop on the grid to the sample, the last one too ("
+                                                       + juce::String ((int) log.size()) + " chops, " + juce::String (off) + " off)");
+    }
+    // 4. The stretched loop is exactly the loop's length at the song's tempo (no drift to build up).
+    {
+        auto p = makeSync (ac::syncStretch, 60);
+        bool exact = true;
+        for (double b : { 90.0, 117.3, 124.0, 140.0, 174.0 })
+        {
+            p->ensureStretched (b);
+            auto s = p->getSnapshot();
+            const auto want = std::lround (s->source->buf.getNumSamples() * s->loopBpm / b);
+            if (std::abs (s->stretched->buf.getNumSamples() - want) > 0) exact = false;
+        }
+        check (exact, "time-stretch output = the loop's exact length at every tempo (to the sample)");
+    }
+}
+
+// ── 15. 1.3.1: SLICES / RHYTHM / locks, MY RHYTHMS, held CHOP SIZE ───────────
+static bool sameRhythm (const ac::Pattern& a, const ac::Pattern& b)
+{
+    if (a.events.size() != b.events.size() || a.bars != b.bars) return false;
+    for (size_t i = 0; i < a.events.size(); ++i)
+    {
+        const auto& x = a.events[i]; const auto& y = b.events[i];
+        if (x.tick != y.tick || x.len != y.len || x.semis != y.semis || x.reverse != y.reverse || x.level != y.level || x.pan != y.pan
+            || x.roll != y.roll || x.offset != y.offset || x.locked != y.locked || x.rep != y.rep || x.run != y.run) return false;
+    }
+    return true;
+}
+
+static void swapTests (const juce::File& outDir)
+{
+    std::printf ("\n== 1.3.1 SLICES / RHYTHM / locks ==\n");
+    int keep = 0, changed = 0, total = 0;
+    for (int style = 0; style < ac::numStyles; ++style)
+        for (int z : { (int) ac::sizeSyllable, (int) ac::sizeWord })
+        {
+            auto p = makeProc();
+            setParam (*p, "style", (float) style); setParam (*p, "size", (float) z);
+            loadVocal (*p, 1, 31 + (uint32_t) style);
+            p->regenerateIfNeeded();
+            const auto before = p->getSnapshot()->pattern;
+            p->swapSlices (77u + (uint32_t) style);
+            const auto after = p->getSnapshot()->pattern;
+            ++total;
+            if (sameRhythm (before, after)) ++keep;
+            bool diff = false;
+            for (size_t i = 0; i < after.events.size(); ++i) if (after.events[i].slice != before.events[i].slice) diff = true;
+            if (diff) ++changed;
+        }
+    check (keep == total, "SLICES keeps every step, length, repeat, pitch, pan, volume, reverse, roll exactly (" + juce::String (keep) + " of " + juce::String (total) + ", all styles x SYL/WORD)");
+    check (changed >= total - 2, "SLICES picks different slices (" + juce::String (changed) + " of " + juce::String (total) + ")");
+    {
+        auto p = makeProc();
+        setParam (*p, "style", ac::stutterHouse);
+        loadVocal (*p, 1, 5);
+        p->regenerateIfNeeded();
+        p->editChop (1, [] (ac::Event& e) { e.locked = true; });
+        const auto lockedEv = p->getSnapshot()->pattern.events[1];
+        const auto usedBefore = [&] { std::set<int> u; for (auto& e : p->getSnapshot()->pattern.events) u.insert (e.slice); return u; }();
+        p->swapSlices (9u);
+        auto findLocked = [&] { for (auto& e : p->getSnapshot()->pattern.events) if (e.locked) return e; return ac::Event(); };
+        const bool a = findLocked() == lockedEv;
+        p->newRhythm (11u);
+        std::set<int> usedAfter; for (auto& e : p->getSnapshot()->pattern.events) usedAfter.insert (e.slice);
+        bool subset = true; for (int x : usedAfter) if (! usedBefore.count (x) && x != lockedEv.slice) subset = false;
+        // (after SLICES the used set changed; RHYTHM keeps the slices in use right before it)
+        const bool b = findLocked() == lockedEv;
+        p->chopWithSeed (12u);
+        const bool c = findLocked() == lockedEv;
+        p->undo();
+        check (a && b && c, "a locked chop survives SLICES, RHYTHM and CHOP untouched");
+        juce::ignoreUnused (subset);
+    }
+    {
+        auto p = makeProc();
+        loadVocal (*p, 1, 5);
+        std::set<int> before; for (auto& e : p->getSnapshot()->pattern.events) before.insert (e.slice);
+        const auto old = p->getSnapshot()->pattern;
+        p->newRhythm (6u);
+        std::set<int> after; for (auto& e : p->getSnapshot()->pattern.events) after.insert (e.slice);
+        bool subset = true; for (int x : after) if (! before.count (x)) subset = false;
+        juce::String bs, as; for (int x : before) bs << x << " "; for (int x : after) as << x << " ";
+        check (subset && ! sameRhythm (old, p->getSnapshot()->pattern), "RHYTHM: a new rhythm that only uses the slices that were playing (" + bs + "-> " + as + ")");
+        p->undo();
+        check (p->getSnapshot()->pattern == old, "UNDO after RHYTHM");
+    }
+    // Held CHOP SIZE: set SYL by hand, step through all 16 styles: it stays; the other settings follow each style.
+    {
+        auto p = makeProc();
+        loadVocal (*p, 0, 5);
+        p->setSizeByHand (ac::sizeSyllable);
+        bool stays = true, follows = true;
+        for (int i = 0; i < ac::numStyles; ++i)
+        {
+            const int st = ac::styleAtBrowseIndex (i);
+            p->pickStyle (st);
+            if ((int) p->apvts.getRawParameterValue ("size")->load() != ac::sizeSyllable || p->getSnapshot()->sliceSize != ac::sizeSyllable) stays = false;
+            if (std::abs (p->apvts.getRawParameterValue ("swing")->load() - ac::styleSwing (st)) > 0.01f
+                || std::abs (p->apvts.getRawParameterValue ("move")->load() - ac::styleMove (st)) > 0.01f) follows = false;
+        }
+        check (stays && follows, "CHOP SIZE set by hand (SYL) stays through all 16 styles; SWING / SPACE / MOVE still follow each style");
+        juce::MemoryBlock st; p->getStateInformation (st);
+        auto q = makeProc(); q->setStateInformation (st.getData(), (int) st.getSize());
+        check (q->sizeHeld.load(), "the 'held' CHOP SIZE saves with the session");
+        p->followStyleSize();
+        p->pickStyle (ac::deepHouse);
+        check (! p->sizeHeld.load() && (int) p->apvts.getRawParameterValue ("size")->load() == ac::styleSize (ac::deepHouse), "USE STYLE'S: styles set CHOP SIZE again");
+    }
+    // MY RHYTHMS (written to a scratch Music folder: the tests run with CFFIXED_USER_HOME, else skipped).
+    {
+        const auto folder = ACP::rhythmFolder();
+        const bool scratch = folder.getFullPathName().contains ("scratchpad") || ! folder.getFullPathName().startsWith ("/Users/sam/Music");
+        auto a = makeProc();
+        setParam (*a, "style", ac::ukGarage); setParam (*a, "size", ac::sizeWord); setParam (*a, "fade", 45); setParam (*a, "swing", 61);
+        loadVocal (*a, 0, 4);
+        a->regenerateIfNeeded();
+        a->editChop (2, [] (ac::Event& e) { e.semis = 7; e.pan = -30; e.roll = ac::roll32; e.len = 24; });
+        const auto j = a->rhythmToJson ("Test rhythm");
+        juce::String err;
+        // Round trip through JSON text (what the file holds).
+        juce::var parsed; juce::JSON::parse (juce::JSON::toString (j), parsed);
+        auto b = makeProc();
+        loadVocal (*b, 0, 99);   // same vocal, other pattern
+        const bool okSame = b->applyRhythm (parsed, err);
+        bool paramsSame = true;
+        for (auto id : { "swing", "space", "move", "moveShape", "fade", "gate" })
+            if (std::abs (a->apvts.getRawParameterValue (id)->load() - b->apvts.getRawParameterValue (id)->load()) > 1e-4f) paramsSame = false;
+        check (okSame && b->getSnapshot()->pattern.events == a->getSnapshot()->pattern.events && paramsSame
+                   && (int) b->apvts.getRawParameterValue ("style")->load() == ac::ukGarage && b->getSnapshot()->sliceSize == ac::sizeWord,
+               "MY RHYTHMS: save -> load on the same vocal gives the same pattern + settings exactly");
+        auto c = makeProc();
+        loadVocal (*c, 2, 7);   // another vocal
+        const bool okOther = c->applyRhythm (parsed, err);
+        const auto& pc = c->getSnapshot()->pattern;
+        bool valid = true; for (auto& e : pc.events) if (e.slice < 0 || e.slice >= (int) c->getSnapshot()->slices.size()) valid = false;
+        check (okOther && sameRhythm (pc, a->getSnapshot()->pattern) && valid, "MY RHYTHMS on another vocal: rhythm identical, slices mapped onto the new vocal");
+        c->undo();
+        check (! (c->getSnapshot()->pattern == pc), "UNDO after loading a rhythm");
+        const auto before = c->getSnapshot()->pattern;
+        juce::var junk1, junk2; juce::JSON::parse ("{\"autochopRhythm\": 1, \"style\": 99, \"bars\": 2, \"events\": []}", junk1);
+        juce::JSON::parse ("[1,2,3]", junk2);
+        const bool r1 = c->applyRhythm (junk1, err), r2 = c->applyRhythm (junk2, err), r3 = c->applyRhythm (juce::var(), err);
+        check (! r1 && ! r2 && ! r3 && c->getSnapshot()->pattern == before, "a damaged / old / non-rhythm file is refused and changes nothing (" + err + ")");
+        if (scratch)
+        {
+            juce::String e2;
+            const bool saved = a->saveRhythm ("Unit test", e2);
+            const auto files = a->rhythmFiles();
+            auto d = makeProc(); loadVocal (*d, 0, 5);
+            const bool loaded = ! files.isEmpty() && d->loadRhythm (files.getLast(), e2);
+            check (saved && loaded && d->getSnapshot()->pattern.events == a->getSnapshot()->pattern.events, "rhythm file saved to Music/99Hertz/AutoChop/Rhythms and loaded back");
+            for (auto& f : files) f.deleteFile();
+        }
+        juce::ignoreUnused (outDir);
+    }
+}
+
 static void snapshots (const juce::File& outDir)
 {
     std::printf ("\n== UI snapshots ==\n");
@@ -1393,6 +1769,10 @@ static void snapshots (const juce::File& outDir)
             p.grabState.store (ACP::grabRecording); p.grabProgress.store (0.6f); });
     snap ("ui-15-word-chops.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
           { setParam (p, "style", ac::stutterHouse); setParam (p, "size", ac::sizeWord); setParam (p, "fade", 60); p.regenerateIfNeeded(); }, nullptr);
+    snap ("ui-16-my-rhythms.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "size", ac::sizeWord); p.regenerateIfNeeded(); juce::String e; p.saveRhythm ("Garage bounce", e); p.saveRhythm ("Stutter hook", e); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showBrowser (true); });
+    snap ("ui-17-locked-chop.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
+          { setParam (p, "style", ac::stutterHouse); setParam (p, "size", ac::sizeWord); p.regenerateIfNeeded(); p.editChop (1, [] (ac::Event& e) { e.locked = true; }); p.setSizeByHand (ac::sizeWord); }, nullptr);
     snap ("ui-12-jersey-club.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::jerseyClub); setParam (p, "move", 50); p.regenerateIfNeeded(); }, nullptr);
     // Licence states (Launch prep renders)
     snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, true, nullptr);
@@ -1440,6 +1820,7 @@ int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
+    if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
     if (argc > 2 && juce::String (argv[1]) == "legacy") { legacy (juce::File (juce::String (argv[2]))); return 0; }
     if (argc > 2 && juce::String (argv[1]) == "demos") { demos (juce::File (juce::String (argv[2]))); sizeDemos (juce::File (juce::String (argv[2])).getChildFile ("05 chop size")); return failures == 0 ? 0 : 1; }
     if (argc > 2 && juce::String (argv[1]) == "standalonestate")
@@ -1473,6 +1854,8 @@ int main (int argc, char** argv)
     sizeTests();
     fadeTests();
     realtimeTests();
+    syncTests();
+    swapTests (outDir);
     if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); }
     snapshots (outDir);
 

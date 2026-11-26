@@ -423,8 +423,171 @@ void AutoChopAudioProcessor::chopWithSeed (uint32_t seed)
     auto s = copyCurrent();
     if (! s->hasAudio()) return;
     pushUndo (*s);
+    const auto old = s->pattern;
     s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed, s->sliceSize);
+    ac::keepLocked (s->pattern, old);
+    if (std::any_of (old.events.begin(), old.events.end(), [] (const ac::Event& e) { return e.locked; })) s->pattern.edited = true;
     publish (s);
+}
+
+bool AutoChopAudioProcessor::swapSlices (std::optional<uint32_t> seed)
+{
+    const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        auto np = ac::swapSlices (s.pattern, s.slices, s.source->rate, sd);
+        if (np == s.pattern) return false;
+        s.pattern = np;
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::newRhythm (std::optional<uint32_t> seed)
+{
+    const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        s.pattern = ac::newRhythm (s.pattern, s.slices, s.source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, s.sliceSize);
+        return true;
+    });
+}
+
+void AutoChopAudioProcessor::pickStyle (int st)
+{
+    st = juce::jlimit (0, ac::numStyles - 1, st);
+    auto set = [this] (const char* id, float v)
+    {
+        auto* prm = apvts.getParameter (id);
+        prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 (v)); prm->endChangeGesture();
+    };
+    set ("style", (float) st);
+    set ("swing", ac::styleSwing (st)); set ("space", ac::styleSpace (st)); set ("move", ac::styleMove (st));
+    if (! sizeHeld.load()) set ("size", (float) ac::styleSize (st));   // CHOP SIZE stays if you set it yourself
+    regenerateIfNeeded();
+}
+
+void AutoChopAudioProcessor::setSizeByHand (int size)
+{
+    sizeHeld.store (true);
+    setChoice ("size", juce::jlimit (0, ac::numSizes - 1, size));
+    regenerateIfNeeded();
+}
+
+void AutoChopAudioProcessor::followStyleSize()
+{
+    sizeHeld.store (false);
+    setChoice ("size", ac::styleSize ((int) pStyle->load()));
+    regenerateIfNeeded();
+}
+
+// ── MY RHYTHMS ───────────────────────────────────────────────────────────────
+juce::File AutoChopAudioProcessor::rhythmFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("99Hertz").getChildFile ("AutoChop").getChildFile ("Rhythms");
+}
+
+juce::Array<juce::File> AutoChopAudioProcessor::rhythmFiles() const
+{
+    auto files = rhythmFolder().findChildFiles (juce::File::findFiles, false, "*.json");
+    files.sort();
+    return files;
+}
+
+juce::var AutoChopAudioProcessor::rhythmToJson (const juce::String& name) const
+{
+    auto s = getSnapshot();
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("autochopRhythm", 1);
+    o->setProperty ("name", name);
+    o->setProperty ("style", s->pattern.style);
+    o->setProperty ("bars", s->pattern.bars);
+    o->setProperty ("seed", (juce::int64) s->pattern.seed);
+    o->setProperty ("size", s->sliceSize);
+    o->setProperty ("words", s->pattern.words);
+    o->setProperty ("numSlices", (int) s->slices.size());
+    o->setProperty ("hook", ac::hookSlice (s->slices, s->source != nullptr ? s->source->rate : 44100.0));
+    auto* prm = new juce::DynamicObject();
+    for (auto id : { "swing", "space", "move", "moveShape", "fade", "gate", "pitch", "tone", "mix" })
+        prm->setProperty (id, apvts.getRawParameterValue (id)->load());
+    o->setProperty ("params", juce::var (prm));
+    juce::Array<juce::var> evs;
+    for (auto& e : s->pattern.events)
+        evs.add (juce::Array<juce::var> { e.tick, e.len, e.slice, e.semis, e.reverse ? 1 : 0, e.level, e.pan, e.roll, e.offset, e.locked ? 1 : 0 });
+    o->setProperty ("events", evs);
+    return juce::var (o);
+}
+
+bool AutoChopAudioProcessor::saveRhythm (const juce::String& name, juce::String& error)
+{
+    if (! getSnapshot()->hasAudio()) { error = "LOAD A VOCAL FIRST"; return false; }
+    const auto clean = juce::File::createLegalFileName (name.trim().isEmpty() ? juce::String ("My rhythm") : name.trim());
+    auto dir = rhythmFolder();
+    if (! dir.createDirectory()) { error = "CAN'T WRITE TO MUSIC/99HERTZ"; return false; }
+    auto f = dir.getChildFile (clean + ".json");
+    if (f.existsAsFile()) f = f.getNonexistentSibling (true);
+    if (! f.replaceWithText (juce::JSON::toString (rhythmToJson (f.getFileNameWithoutExtension()), false))) { error = "CAN'T SAVE THE RHYTHM"; return false; }
+    return true;
+}
+
+bool AutoChopAudioProcessor::applyRhythm (const juce::var& j, juce::String& error)
+{
+    // Check everything first: a bad or old file changes nothing.
+    if (! j.isObject() || (int) j.getProperty ("autochopRhythm", 0) != 1 || ! j.getProperty ("events", {}).isArray())
+    { error = "THAT ISN'T AN AUTOCHOP RHYTHM"; return false; }
+    if (! getSnapshot()->hasAudio()) { error = "LOAD A VOCAL FIRST"; return false; }
+    const int style = (int) j.getProperty ("style", -1), bars = (int) j.getProperty ("bars", 0), size = (int) j.getProperty ("size", -1);
+    const int oldN = (int) j.getProperty ("numSlices", 0), oldHook = (int) j.getProperty ("hook", 0);
+    if (style < 0 || style >= ac::numStyles || (bars != 1 && bars != 2 && bars != 4) || size < 0 || size >= ac::numSizes || oldN < 1)
+    { error = "THAT RHYTHM FILE IS DAMAGED"; return false; }
+    ac::Pattern pat;
+    pat.style = style; pat.bars = bars; pat.seed = (uint32_t) (juce::int64) j.getProperty ("seed", 0); pat.words = (bool) j.getProperty ("words", false);
+    for (auto& ev : *j.getProperty ("events", {}).getArray())
+    {
+        if (! ev.isArray() || ev.size() < 9) { error = "THAT RHYTHM FILE IS DAMAGED"; return false; }
+        ac::Event e;
+        e.tick = ev[0]; e.len = ev[1]; e.slice = ev[2]; e.semis = ev[3]; e.reverse = (int) ev[4] != 0; e.level = ev[5];
+        e.pan = ev[6]; e.roll = ev[7]; e.offset = ev[8]; e.locked = ev.size() > 9 && (int) ev[9] != 0;
+        if (e.tick < 0 || e.tick >= pat.lengthTicks() || e.len <= 0 || e.slice < 0 || e.slice >= oldN) { error = "THAT RHYTHM FILE IS DAMAGED"; return false; }
+        pat.events.push_back (e);
+    }
+    if (pat.events.empty()) { error = "THAT RHYTHM IS EMPTY"; return false; }
+
+    pushUndoNow();
+    // The rhythm's own settings (an explicit load: it may change CHOP SIZE too).
+    setChoice ("style", style);
+    for (int i = 0; i < ac::numBarChoices; ++i) if (ac::barsFor (i) == bars) setChoice ("bars", i);
+    setChoice ("size", size);
+    if (auto* prm = j.getProperty ("params", {}).getDynamicObject())
+        for (auto& nv : prm->getProperties())
+            if (auto* ap = apvts.getParameter (nv.name.toString()))
+            {
+                ap->beginChangeGesture(); ap->setValueNotifyingHost (ap->convertTo0to1 ((float) (double) nv.value)); ap->endChangeGesture();
+            }
+    const juce::ScopedLock el (editLock);
+    auto s = copyCurrent();
+    if (s->sliceSize != size)
+    {
+        auto sl = ac::sliceAudioSized (s->source->buf, s->source->rate, s->loopBpm, size);
+        if (! sl.empty()) { s->slices = std::move (sl); s->sliceSize = size; }
+    }
+    // Same rhythm on this vocal: the saved hook -> this vocal's hook, every other slice by its place in the vocal.
+    const int n = (int) s->slices.size(), hook = ac::hookSlice (s->slices, s->source->rate);
+    for (auto& e : pat.events)
+        e.slice = e.slice == oldHook ? hook
+                                     : (oldN == n ? e.slice : juce::jlimit (0, n - 1, (int) std::lround ((double) e.slice * (n - 1) / juce::jmax (1, oldN - 1))));
+    pat.numSlices = n;
+    pat.edited = true;
+    ac::tidyPattern (pat, n);
+    s->pattern = pat;
+    publish (s);
+    return true;
+}
+
+bool AutoChopAudioProcessor::loadRhythm (const juce::File& f, juce::String& error)
+{
+    juce::var j;
+    if (! f.existsAsFile() || juce::JSON::parse (f.loadFileAsString(), j).failed()) { error = "CAN'T READ THAT RHYTHM"; return false; }
+    return applyRhythm (j, error);
 }
 
 void AutoChopAudioProcessor::regenerateIfNeeded()
@@ -762,6 +925,7 @@ void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
             gz.flush();
         }
     }
+    chopTree.setProperty ("sizeHeld", sizeHeld.load(), nullptr);
     state.appendChild (chopTree, nullptr);
 
     juce::MemoryBlock xmlBlock;
@@ -856,6 +1020,7 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
         undoStack.clear(); redoStack.clear();
         publish (s);
     }
+    sizeHeld.store ((bool) chopTree.getProperty ("sizeHeld", false));
     const bool hadSize = tree.getChildWithProperty ("id", "size").isValid();
     apvts.replaceState (tree);
     if (! hadSize)   // a session from before 1.3: keep its exact sound (FADE 0 = the old edges)

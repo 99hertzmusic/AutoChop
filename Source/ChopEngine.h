@@ -76,6 +76,7 @@ private:
         float level = 1.0f, rel = 1.0f, relStep = 0.0f;
         float chokeStep = 0.0f, gateStep = 0.0f, endFade = 1.0f;   // this chop's own edges (FADE)
         bool curve = false;                         // equal-power (sine) edges instead of straight ones
+        double startBeat = -1.0; juce::uint64 sig = 0;   // which chop this is, exactly (catch-up)
         float gL = 1.0f, gR = 1.0f;                 // pan (exactly 1, 1 when centred)
         bool gater = false;                         // 1/32 volume chop (MOVE shape GATER)
         float gaterLow = 1.0f, gaterEnv = 1.0f;
@@ -84,7 +85,16 @@ private:
     };
     // sub / nsub: which hit of a per-chop REPEAT this is (0 / 1 when the chop has no repeat).
     void startVoice (const Snapshot& s, const EngineParams& p, int eventIndex, int sub, int nsub, double bpm);
-    void startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks = 0);
+    void startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks = 0,
+                        juce::int64 elapsed = 0);
+    // After an edit / a jump / starting mid-song: start the chop that should be sounding right now, part-way in,
+    // exactly where it would be if it had been playing all along (so nothing "jumps out" of time).
+    void catchUp (const Snapshot& s, const EngineParams& p, double nowPpq, double bpm, bool chokeOthers);
+    static juce::uint64 patternHash (const Snapshot& s);
+    static juce::uint64 chopSig (const Event& e, int rep, int run, int gateTicks, int ringTicks);
+    const Snapshot* lastSnap = nullptr;
+    double nextStartBeat = -1.0;
+    juce::uint64 lastHash = 0;
     void renderSpan (const Snapshot* s, const EngineParams& p, float* L, float* R, int from, int to, double bpm);
     static float read (const juce::AudioBuffer<float>& b, int ch, double pos);
 
