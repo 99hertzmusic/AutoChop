@@ -76,6 +76,7 @@ struct Event
     int roll = rollOff;                 // per-chop REPEAT: re-trigger at this rate for the chop's length
     int offset = 0;                     // ticks into the slice to start from (a gated vowel keeps moving on)
     bool locked = false;                // right-click > Lock: CHOP / SLICES / RHYTHM leave this chop alone
+    bool tape = false;                  // FILLS only (never saved): this chop slows to a stop (tape stop)
     // Derived (annotateRepeats, never saved): position in a run of the same chop played back to back.
     int rep = 0, run = 1;
     bool operator== (const Event& o) const
@@ -119,6 +120,16 @@ Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr
 void keepLocked (Pattern& p, const Pattern& from);
 // The strongest slice (what the styles treat as the hook).
 int hookSlice (const std::vector<Slice>& slices, double sr);
+
+// ── 1.4 ──
+// FILLS: one-bar variations made from the pattern's last bar. Index = (type - 1) * 2 + (half bar ? 1 : 0);
+// only events inside the fill (the whole bar, or its second half) are kept.
+std::vector<Pattern> makeFills (const Pattern& p, const std::vector<Slice>& slices, double sr);
+// RANDOM: a small, repeatable change to one chop in one bar (the same bar always gets the same change).
+struct Vary { bool skip = false; int rollSubs = 0, slice = -1, semis = 0, pan = 0; };
+Vary varyChop (const Pattern& p, int eventIndex, juce::int64 bar, float amount);
+// FORMANT: moves the vocal's formants (the "size" of the voice) by `semitones`, keeping its pitch and timing.
+void formantShift (const juce::AudioBuffer<float>& in, double sr, double semitones, juce::AudioBuffer<float>& out);
 
 // Marks runs: the same slice (same direction) played again within one 16th of the last hit is a repeat.
 void annotateRepeats (Pattern& p);

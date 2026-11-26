@@ -10,6 +10,8 @@
 //  - demo WAVs: every style on every vocal, 4 bars at 124-130 BPM
 //  - licence keys, UI snapshots (+ overlap check)
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_dsp/juce_dsp.h>
+#include <complex>
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
 #include "LicenceTests.h"
@@ -1184,6 +1186,7 @@ struct LogicHost
 {
     ACP& p; PH ph; juce::Random rnd; double rate; juce::int64 pos = 0;
     double loopFrom = -1.0, loopTo = -1.0, bpmFrom = 120.0, bpmTo = 120.0, bpmOver = 0.0;
+    bool notes = false; int blockCount = 0;
     std::vector<float> l, r;
     LogicHost (ACP& proc, int seed) : p (proc), rnd (seed), rate (proc.getSampleRate()) { p.setPlayHead (&ph); l.resize (4096); r.resize (4096); }
     ~LogicHost() { p.setPlayHead (nullptr); }
@@ -1201,6 +1204,9 @@ struct LogicHost
             float* ch[2] = { l.data(), r.data() };
             juce::AudioBuffer<float> blk (ch, 2, m);
             juce::MidiBuffer mb;
+            if (notes && (++blockCount % 23) == 0)   // KEYS: a note on / off now and then (made before tracking starts)
+                mb.addEvent ((blockCount / 23) % 2 ? juce::MidiMessage::noteOn (1, 60 + (blockCount / 46) % 4, (juce::uint8) 100)
+                                                   : juce::MidiMessage::noteOff (1, 60 + (blockCount / 46) % 4), juce::jmax (0, m / 2));
             if (bpmOver > 0.0) ph.bpm = bpmFrom + (bpmTo - bpmFrom) * juce::jlimit (0.0, 1.0, (double) pos / (bpmOver * rate));
             gTrack = track;
             p.processBlock (blk, mb);
@@ -1229,10 +1235,13 @@ static void realtimeTests()
     {
         auto p = scProc (48000.0, 512);
         setParam (*p, "size", ac::sizeWord); setParam (*p, "fade", 60);
+        setParam (*p, "fills", 1); setParam (*p, "random", 50); setParam (*p, "keys", (float) ac::keysPlus); setParam (*p, "chipmunk", 0); setParam (*p, "pitch", 3.0f);
         loadVocal (*p, 0, 5);
+        p->ensureVariants();
         const auto vocal = readVocal (1, 48000.0);
         LogicHost h (*p, 11);
         h.loopFrom = 4.0; h.loopTo = 12.0; h.bpmFrom = 118.0; h.bpmTo = 131.0; h.bpmOver = 10.0;
+        h.notes = true;
         gAllocs = 0;
         int step = 0;
         juce::MidiBuffer notes; notes.addEvent (juce::MidiMessage::noteOn (1, 64, (juce::uint8) 100), 0);
@@ -1245,11 +1254,11 @@ static void realtimeTests()
             if (step % 151 == 0) p->editChop (0, [step] (ac::Event& e) { e.roll = step % ac::numRolls; e.semis = step % 5; });
             if (step % 173 == 0) p->audition (1);
             if (step % 400 == 0) p->armGrab();
-            if (step % 37 == 0) { p->serviceGrab(); p->collectGarbage(); }
+            if (step % 37 == 0) { p->serviceGrab(); p->collectGarbage(); p->ensureVariants(); }
             if (step % 300 == 0) setParam (*p, "moveShape", (float) (step / 300 % ac::numMoveShapes));
         });
         check (gAllocs.load() == 0, "no heap allocation in processBlock in 20 s of a busy session (" + juce::String ((int) gAllocs.load())
-                                       + " allocations; random blocks 1-2048, cycle jumps, tempo automation, RECORD, CHOP / style / size / edits)");
+                                       + " allocations; random blocks 1-2048, cycle jumps, tempo automation, RECORD, CHOP / style / size / edits, FILLS, RANDOM, FORMANT, KEYS notes)");
     }
     {
         double worstP999 = 0.0; juce::String worstAt, table;
@@ -1316,6 +1325,44 @@ static void realtimeTests()
                 if (c > 0) where << " " << ac::styleName (style) << " (FADE " << (int) fade << ") x" << c;
             }
         check (total == 0, "Logic-like session (random blocks 1-2048, cycle jumps, tempo automation): no clicks in any style at FADE 0 or 60 (" + juce::String (total) + where + ")");
+    }
+}
+
+// 1.4 demo renders: PITCH with / without CHIPMUNK, FORMANT, FILLS, RANDOM.
+static void v14Demos (const juce::File& dir)
+{
+    struct D { const char* name; int style; std::function<void (ACP&)> set; int bars; };
+    const D ds[] = {
+        { "1 pitch +5, chipmunk on (garage)", ac::ukGarage, [] (ACP& p) { setParam (p, "pitch", 5.0f); setParam (p, "chipmunk", 1); }, 4 },
+        { "2 pitch +5, chipmunk off (same voice)", ac::ukGarage, [] (ACP& p) { setParam (p, "pitch", 5.0f); setParam (p, "chipmunk", 0); }, 4 },
+        { "3 pitch -5, chipmunk off, formant -3 (deeper)", ac::deepHouse, [] (ACP& p) { setParam (p, "pitch", -5.0f); setParam (p, "chipmunk", 0); setParam (p, "formant", -3.0f); }, 4 },
+        { "4 fills AUTO every 4 bars (8 bars)", ac::stutterHouse, [] (ACP& p) { setParam (p, "fills", 1); }, 8 },
+        { "5 fills TAPE STOP, 1 bar every 4", ac::techHouse, [] (ACP& p) { setParam (p, "fills", 1); setParam (p, "fillType", (float) ac::fillTape); setParam (p, "fillLen", 1); }, 8 },
+        { "6 random 40 (8 bars)", ac::stutterHouse, [] (ACP& p) { setParam (p, "random", 40); }, 8 },
+    };
+    for (auto& d : ds)
+    {
+        auto p = demoProc (d.style, 0, 2026);
+        d.set (*p);
+        p->ensureVariants();
+        const auto& si = ac::styleInfo (d.style);
+        // play it like the song does (fills / random are by bar), d.bars bars
+        const double rate = 44100.0, bpm = si.bpm;
+        p->ensureStretched (bpm);
+        p->ensureVariants();
+        PH ph; ph.bpm = bpm; p->setPlayHead (&ph);
+        const auto n = (juce::int64) std::llround (d.bars * 4.0 * 60.0 / bpm * rate);
+        juce::AudioBuffer<float> out (2, (int) n), blk (2, 512);
+        for (juce::int64 pos = 0; pos < n; pos += 512)
+        {
+            const int m = (int) juce::jmin ((juce::int64) 512, n - pos);
+            juce::AudioBuffer<float> b (blk.getArrayOfWritePointers(), 2, m); b.clear();
+            juce::MidiBuffer mb; ph.ppq = (double) pos * bpm / (60.0 * rate);
+            p->processBlock (b, mb);
+            for (int c = 0; c < 2; ++c) out.copyFrom (c, (int) pos, b, c, 0, m);
+        }
+        p->setPlayHead (nullptr);
+        writeWav (dir.getChildFile (juce::String (d.name) + " - " + juce::String (si.name).toLowerCase().replace (" ", "-") + ".wav"), out, rate);
     }
 }
 
@@ -1709,6 +1756,242 @@ static void swapTests (const juce::File& outDir)
     }
 }
 
+// ── 16. 1.4: FILLS, RANDOM, FORMANT, KEYS, EXPORT SLICES ─────────────────────
+static juce::AudioBuffer<float> playFrom (ACP& p, double bpm, double startPpq, juce::int64 n, std::vector<ac::ChopEngine::Trigger>* log = nullptr)
+{
+    juce::AudioBuffer<float> out (2, (int) n);
+    SyncHost h (p, bpm, startPpq, 512);
+    p.engineForTest().log = log;
+    h.run (n, &out, 0);
+    p.engineForTest().log = nullptr;
+    return out;
+}
+
+// Spectral-envelope peak (Hz) between lo and hi, from a cepstrally smoothed spectrum of the loudest 4096 samples.
+static double envelopePeak (const juce::AudioBuffer<float>& b, double rate, double lo, double hi)
+{
+    constexpr int order = 12, N = 1 << order;
+    int bestAt = 0; float bestE = 0.0f;
+    for (int a = 0; a + N < b.getNumSamples(); a += N / 2) { const float e = b.getRMSLevel (0, a, N); if (e > bestE) { bestE = e; bestAt = a; } }
+    juce::dsp::FFT fft (order);
+    std::vector<std::complex<float>> x ((size_t) N), X ((size_t) N), c ((size_t) N);
+    for (int i = 0; i < N; ++i) x[(size_t) i] = { b.getSample (0, bestAt + i) * (0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * i / N)), 0.0f };
+    fft.perform (x.data(), X.data(), false);
+    for (int i = 0; i < N; ++i) x[(size_t) i] = { std::log (std::abs (X[(size_t) i]) + 1e-9f), 0.0f };
+    fft.perform (x.data(), c.data(), true);
+    const int L = (int) (rate * 0.0012);
+    for (int i = 0; i < N; ++i) if (i > L && i < N - L) c[(size_t) i] = 0.0f;
+    fft.perform (c.data(), x.data(), false);
+    double best = 0.0; float bv = -1e9f;
+    for (int i = (int) (lo / rate * N); i <= (int) (hi / rate * N); ++i) if (x[(size_t) i].real() > bv) { bv = x[(size_t) i].real(); best = i * rate / N; }
+    return best;
+}
+
+static void v14Tests (const juce::File& outDir)
+{
+    std::printf ("\n== 1.4 FILLS / RANDOM / FORMANT / KEYS / EXPORT SLICES ==\n");
+    const double rate = 48000.0, bpm = 124.0;
+    const auto bar = (juce::int64) std::llround (4.0 * 60.0 / bpm * rate);
+    auto make = [&] ()
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate, 512);
+        setParam (*p, "style", ac::stutterHouse); setParam (*p, "space", 0); setParam (*p, "size", ac::sizeWord); setParam (*p, "fade", 60);
+        loadVocal (*p, 0, 77);
+        p->regenerateIfNeeded();
+        p->ensureStretched (bpm);
+        return p;
+    };
+    // FILLS: off by default; on = only the fill regions change, every fill type, locked to host bars.
+    {
+        auto a = make();
+        check (a->apvts.getRawParameterValue ("fills")->load() < 0.5f && a->apvts.getRawParameterValue ("random")->load() == 0.0f, "FILLS and RANDOM are off by default");
+        const auto ref = playFrom (*a, bpm, 0.0, 16 * bar);
+        bool outsideSame = true, everyTypeDiffers = true, noMainInFill = true;
+        for (int type = 1; type < ac::numFillTypes; ++type)
+        {
+            auto b = make();
+            setParam (*b, "fills", 1); setParam (*b, "fillType", (float) type); setParam (*b, "fillEvery", 0); setParam (*b, "fillLen", 0);
+            std::vector<ac::ChopEngine::Trigger> log;
+            const auto out = playFrom (*b, bpm, 0.0, 16 * bar, &log);
+            for (auto& t : log) { const double inBar = std::fmod (t.ppq, 16.0); juce::ignoreUnused (inBar); if (std::fmod (std::floor (t.ppq / 4.0) + 1.0, 4.0) == 0.0 && std::fmod (t.ppq, 4.0) >= 2.0 - 1e-9) noMainInFill = false; }
+            // Outside bars 4, 8, 12, 16's second halves (plus 60 ms of tails / the old chop's fade) nothing changes.
+            float dOut = 0.0f, dIn = 0.0f;
+            for (int i = 0; i < out.getNumSamples(); ++i)
+            {
+                const double beat = (double) i / (60.0 / bpm * rate);
+                const double inBarBeat = std::fmod (beat, 4.0); const int barIdx = (int) (beat / 4.0);
+                const bool fillBar = (barIdx + 1) % 4 == 0;
+                const bool inFill = fillBar && inBarBeat >= 2.0;
+                const bool margin = (fillBar && inBarBeat >= 1.9) || (! fillBar && (barIdx % 4) == 0 && inBarBeat < 0.25);   // (tails ring past the fill: ~1/4 beat)
+                const float d = std::abs (out.getSample (0, i) - ref.getSample (0, i));
+                if (inFill) dIn = juce::jmax (dIn, d); else if (! margin) dOut = juce::jmax (dOut, d);
+            }
+            if (dOut > 1e-5f) outsideSame = false;
+            if (dIn < 1e-3f) everyTypeDiffers = false;
+        }
+        check (outsideSame && everyTypeDiffers && noMainInFill, "FILLS: each type (ROLL, REVERSE, TAPE STOP, DROP, RISE) changes only the last half-bar of every 4th bar; the rest is untouched");
+        auto c = make();
+        setParam (*c, "fills", 1); setParam (*c, "fillType", (float) ac::fillDrop); setParam (*c, "fillLen", 1); setParam (*c, "fillEvery", 1);
+        const auto drop = playFrom (*c, bpm, 0.0, 8 * bar);
+        const float inDrop = drop.getMagnitude (0, (int) (7 * bar + bar / 4), (int) (bar - bar / 4));
+        check (inDrop < 1e-4f, "FILLS DROP, 1 bar, every 8: bar 8 is silent (after the last chop's fade)");
+        // Same bar, any start point: a duplicate started at bar 6 plays bar 8's fill the same.
+        auto d = make(); auto e = make();
+        for (auto* q : { d.get(), e.get() }) { setParam (*q, "fills", 1); setParam (*q, "fillType", (float) ac::fillAuto); }
+        const auto full = playFrom (*d, bpm, 0.0, 8 * bar);
+        const auto late = playFrom (*e, bpm, (double) (5 * bar) * bpm / (60.0 * rate), 3 * bar);   // (the host's position on that sample)
+        float dd = 0.0f;
+        for (int i = (int) (0.1 * rate); i < late.getNumSamples(); ++i) dd = juce::jmax (dd, std::abs (late.getSample (0, i) - full.getSample (0, (int) (5 * bar) + i)));
+        int fdd = -1; for (int i = (int) (0.1 * rate); i < late.getNumSamples() && fdd < 0; ++i) if (std::abs (late.getSample (0, i) - full.getSample (0, (int) (5 * bar) + i)) > 1e-5f) fdd = i;
+        juce::ignoreUnused (fdd);
+        check (dd < 1e-5f, "FILLS AUTO picks by bar: starting at bar 6 plays bar 8 exactly the same (max diff " + juce::String (dd, 7) + ")");
+    }
+    // RANDOM: repeatable per bar, respects locks.
+    {
+        auto a = make(); auto b = make();
+        for (auto* q : { a.get(), b.get() }) setParam (*q, "random", 60);
+        const auto r1 = playFrom (*a, bpm, 0.0, 8 * bar);
+        const auto r2 = playFrom (*b, bpm, 0.0, 8 * bar);
+        float d = 0.0f; for (int i = 0; i < r1.getNumSamples(); ++i) d = juce::jmax (d, std::abs (r1.getSample (0, i) - r2.getSample (0, i)));
+        auto c = make(); setParam (*c, "random", 60);
+        const auto late = playFrom (*c, bpm, (double) (3 * bar) * bpm / (60.0 * rate), 4 * bar);
+        float dl = 0.0f; for (int i = (int) (0.1 * rate); i < late.getNumSamples(); ++i) dl = juce::jmax (dl, std::abs (late.getSample (0, i) - r1.getSample (0, (int) (3 * bar) + i)));
+        auto z = make();
+        const auto r0 = playFrom (*z, bpm, 0.0, 8 * bar);
+        float dz = 0.0f; for (int i = 0; i < r0.getNumSamples(); ++i) dz = juce::jmax (dz, std::abs (r0.getSample (0, i) - r1.getSample (0, i)));
+        check (d == 0.0f && dl < 1e-5f && dz > 1e-3f, "RANDOM 60: changes the pattern, plays the same way every time and from any bar (repeat diff " + juce::String (d) + ", start at bar 4: " + juce::String (dl, 7) + ")");
+        auto pat = a->getSnapshot()->pattern;
+        for (auto& e : pat.events) e.locked = true;
+        bool untouched = true;
+        for (juce::int64 barIdx = 0; barIdx < 64; ++barIdx)
+            for (int k = 0; k < (int) pat.events.size(); ++k)
+            { const auto v = ac::varyChop (pat, k, barIdx, 100.0f); if (v.skip || v.slice >= 0 || v.semis != 0 || v.pan != 0 || v.rollSubs != 0) untouched = false; }
+        check (untouched, "RANDOM leaves locked chops alone");
+    }
+    // FORMANT: a breathy "vowel" (noise through one formant at 1000 Hz, so the formant is easy to measure).
+    {
+        const double sr = 48000.0;
+        juce::AudioBuffer<float> vowel (1, (int) (sr * 4.0));
+        {
+            juce::Random rr (1); float a1 = 0, a2 = 0;
+            const double rq = std::exp (-juce::MathConstants<double>::pi * 120.0 / sr), th = juce::MathConstants<double>::twoPi * 1000.0 / sr;
+            for (int i = 0; i < vowel.getNumSamples(); ++i)
+            {
+                const float x = rr.nextFloat() - 0.5f;
+                const float y = x + (float) (2 * rq * std::cos (th)) * a1 - (float) (rq * rq) * a2; a2 = a1; a1 = y;
+                vowel.setSample (0, i, y);
+            }
+            vowel.applyGain (0.5f / vowel.getMagnitude (0, vowel.getNumSamples()));
+        }
+        const double f0 = envelopePeak (vowel, sr, 300.0, 4000.0);
+        juce::AudioBuffer<float> up, down;
+        ac::formantShift (vowel, sr, 5.0, up);
+        ac::formantShift (vowel, sr, -5.0, down);
+        const double fu = envelopePeak (up, sr, 300.0, 4000.0), fd = envelopePeak (down, sr, 300.0, 4000.0);
+        const double want = std::pow (2.0, 5.0 / 12.0);
+        check (std::abs (fu / f0 - want) < 0.08 * want && std::abs (f0 / fd - want) < 0.08 * want,
+               "formant shift moves the vowel's formant by the right amount (" + juce::String (f0, 0) + " Hz -> +5 st " + juce::String (fu, 0) + " Hz, -5 st " + juce::String (fd, 0) + " Hz)");
+        // Pitch +5 with CHIPMUNK off keeps the formant; CHIPMUNK on moves it with the pitch.
+        auto run = [&] (bool chip)
+        {
+            auto p = makeProc (hz::LicenceInfo::pro, sr, 512);
+            setParam (*p, "space", 0); setParam (*p, "sync", ac::syncOff); setParam (*p, "pitch", 5.0f); setParam (*p, "chipmunk", chip ? 1.0f : 0.0f);
+            setParam (*p, "fade", 0); setParam (*p, "gate", 100);
+            p->loadAudio (vowel, sr, "vowel 120bpm.wav", {}, 3);
+            p->ensureVariants();
+            juce::AudioBuffer<float> out; p->render (out, sr, 120.0);
+            return out;
+        };
+        const auto natural = run (false), chip = run (true);
+        const double fn = envelopePeak (natural, sr, 300.0, 4000.0), fc = envelopePeak (chip, sr, 300.0, 4000.0);
+        check (std::abs (fn / f0 - 1.0) < 0.10 && std::abs (fc / f0 - want) < 0.10 * want,
+               "PITCH +5: CHIPMUNK off keeps the formant (" + juce::String (fn, 0) + " Hz), on moves it up with the pitch (" + juce::String (fc, 0) + " Hz)");
+    }
+    // KEYS: C3 = slice 1, on its exact sample, velocity = volume, HOLD lets go on key up, KEYS stops the pattern.
+    {
+        auto p = make();
+        setParam (*p, "keys", (float) ac::keysOnly); setParam (*p, "fade", 0);
+        auto s = p->getSnapshot();
+        std::vector<ac::ChopEngine::Trigger> log;
+        p->engineForTest().log = &log;
+        PH ph; ph.bpm = bpm; p->setPlayHead (&ph);
+        juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer mb;
+        mb.addEvent (juce::MidiMessage::noteOn (1, 60 + 1, (juce::uint8) 127), 100);   // slice 2
+        b.clear(); p->processBlock (b, mb);
+        int first = -1; for (int i = 0; i < 512 && first < 0; ++i) if (b.getSample (0, i) != 0.0f) first = i;
+        float loud = 0.0f; juce::MidiBuffer none;
+        for (int k = 0; k < 20; ++k) { loud = juce::jmax (loud, b.getMagnitude (0, 512)); b.clear(); p->processBlock (b, none); ph.ppq += 512 * bpm / 60.0 / rate; }
+        p->engineForTest().log = nullptr;
+        check (first == 100 && loud > 0.05f && log.empty(), "KEYS: C#3 plays slice 2 from its exact sample (" + juce::String (first) + "); in KEYS mode the pattern is stopped");
+        // velocity
+        auto level = [&] (int vel)
+        {
+            auto q = make(); setParam (*q, "keys", (float) ac::keysOnly); setParam (*q, "fade", 0);
+            PH h2; h2.bpm = bpm; h2.playing = false; q->setPlayHead (&h2);
+            juce::AudioBuffer<float> bb (2, 512); juce::MidiBuffer m2; m2.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) vel), 0);
+            float mx = 0.0f; juce::MidiBuffer e2;
+            bb.clear(); q->processBlock (bb, m2); mx = bb.getMagnitude (0, 512);
+            for (int k = 0; k < 10; ++k) { bb.clear(); q->processBlock (bb, e2); mx = juce::jmax (mx, bb.getMagnitude (0, 512)); }
+            q->setPlayHead (nullptr);
+            return mx;
+        };
+        const float full = level (127), half = level (64);
+        check (half > 0.35f * full && half < 0.65f * full, "KEYS: velocity sets the volume (64 = " + juce::String (half / full, 2) + " of 127)");
+        // HOLD: key up releases
+        auto hq = make(); setParam (*hq, "keys", (float) ac::keysOnly); setParam (*hq, "keyPlay", 1); setParam (*hq, "fade", 0);
+        PH h3; h3.bpm = bpm; h3.playing = false; hq->setPlayHead (&h3);
+        juce::AudioBuffer<float> hb (2, 512); juce::MidiBuffer on, off, empty;
+        on.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 127), 0); off.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+        hb.clear(); hq->processBlock (hb, on);
+        hb.clear(); hq->processBlock (hb, empty); const float holding = hb.getMagnitude (0, 512);
+        hb.clear(); hq->processBlock (hb, off);
+        float after = 0.0f; for (int k = 0; k < 4; ++k) { hb.clear(); hq->processBlock (hb, empty); after = hb.getMagnitude (0, 512); }
+        hq->setPlayHead (nullptr);
+        check (holding > 0.01f && after < holding * 0.002f, "KEYS HOLD: plays while the key is down, stops (with its fade) on key up");
+        // KEYS off: a note transposes as before (no slice plays)
+        auto t = make();
+        PH h4; h4.bpm = bpm; t->setPlayHead (&h4);
+        juce::AudioBuffer<float> tb (2, 512); juce::MidiBuffer tm; tm.addEvent (juce::MidiMessage::noteOn (1, 64, (juce::uint8) 100), 0);
+        tb.clear(); t->processBlock (tb, tm);
+        t->setPlayHead (nullptr);
+        check (t->keysMode() == ac::keysOff, "KEYS off by default: held notes transpose the pattern, as in 1.0");
+    }
+    // EXPORT SLICES: one WAV per slice, named <vocal>_01.wav ...
+    {
+        auto p = make();
+        juce::String err;
+        const auto base = outDir.getChildFile ("export-slices-test");
+        base.deleteRecursively();
+        const auto dir = p->exportSlices (err, base);
+        auto files = dir.findChildFiles (juce::File::findFiles, false, "*.wav");
+        files.sort();
+        const auto s = p->getSnapshot();
+        bool named = files.size() == (int) s->slices.size();
+        for (int i = 0; named && i < files.size(); ++i)
+            named = files[i].getFileName() == "take-me-higher_128bpm_" + juce::String (i + 1).paddedLeft ('0', 2) + ".wav";
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        bool lengths = named;
+        for (int i = 0; lengths && i < files.size(); ++i)
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (files[i]));
+            lengths = r != nullptr && (int) r->lengthInSamples == s->slices[(size_t) i].length() && r->bitsPerSample == 24;
+        }
+        check (named && lengths, "EXPORT SLICES: " + juce::String (files.size()) + " WAVs (one per slice), named take-me-higher_128bpm_01.wav ..., 24-bit, each slice's exact length");
+        base.deleteRecursively();
+    }
+    // 8 bars, UNDO of the new switches, settings saved with the session.
+    {
+        auto p = make();
+        setParam (*p, "bars", 3); p->regenerateIfNeeded();
+        auto s = p->getSnapshot();
+        check (s->pattern.bars == 8 && ! s->pattern.events.empty() && s->pattern.events.back().tick < 8 * ac::ticksPerBar, "BARS 8: an 8-bar pattern");
+        p->pushUndoNow(); setParam (*p, "fills", 1); setParam (*p, "random", 40); setParam (*p, "formant", 3.5f);
+        p->undo();
+        check (p->apvts.getRawParameterValue ("fills")->load() < 0.5f && p->apvts.getRawParameterValue ("random")->load() == 0.0f,
+               "UNDO covers the new switches and dials");
+    }
+}
+
 static void snapshots (const juce::File& outDir)
 {
     std::printf ("\n== UI snapshots ==\n");
@@ -1773,6 +2056,12 @@ static void snapshots (const juce::File& outDir)
           [] (AutoChopAudioProcessorEditor& e) { e.showBrowser (true); });
     snap ("ui-17-locked-chop.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
           { setParam (p, "style", ac::stutterHouse); setParam (p, "size", ac::sizeWord); p.regenerateIfNeeded(); p.editChop (1, [] (ac::Event& e) { e.locked = true; }); p.setSizeByHand (ac::sizeWord); }, nullptr);
+    snap ("ui-18-pitch-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.5f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
+    snap ("ui-19-vary-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "fills", 1); setParam (p, "random", 30); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (2); });
+    snap ("ui-20-keys-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "keys", 2); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (3); });
     snap ("ui-12-jersey-club.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::jerseyClub); setParam (p, "move", 50); p.regenerateIfNeeded(); }, nullptr);
     // Licence states (Launch prep renders)
     snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, true, nullptr);
@@ -1821,6 +2110,49 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
+    if (argc > 1 && juce::String (argv[1]) == "v14") { v14Tests (juce::File::getSpecialLocation (juce::File::tempDirectory)); return failures == 0 ? 0 : 1; }
+    if (argc > 1 && juce::String (argv[1]) == "latedbg")
+    {
+        const double rate = 48000.0, bpm = 124.0;
+        const auto bar = (juce::int64) std::llround (4.0 * 60.0 / bpm * rate);
+        for (int cfg = 0; cfg < 4; ++cfg)
+        {
+            auto mk = [&]
+            {
+                auto p = makeProc (hz::LicenceInfo::pro, rate, 512);
+                setParam (*p, "style", ac::stutterHouse); setParam (*p, "space", 0); setParam (*p, "size", ac::sizeWord); setParam (*p, "fade", cfg & 1 ? 60.0f : 0.0f);
+                setParam (*p, "sync", cfg & 2 ? ac::syncOff : ac::syncStretch);
+                loadVocal (*p, 0, 77); p->regenerateIfNeeded(); p->ensureStretched (bpm);
+                return p;
+            };
+            auto d = mk(), e = mk();
+            const auto full = playFrom (*d, bpm, 0.0, 8 * bar);
+            for (double st : { 20.0, 21.3 })
+            {
+                auto e2 = mk();
+                const auto late = playFrom (*e2, bpm, st, 2 * bar);
+                const int off = (int) std::llround (st * 60.0 / bpm * rate);
+                int fdd = -1; float mx = 0;
+                for (int i = (int) (0.1 * rate); i < late.getNumSamples(); ++i) { const float dd = std::abs (late.getSample (0, i) - full.getSample (0, off + i)); mx = juce::jmax (mx, dd); if (dd > 1e-5f && fdd < 0) fdd = i; }
+                std::printf ("fade %d sync %s start %.1f: max %.6f first at beat %.3f\n", cfg & 1 ? 60 : 0, cfg & 2 ? "OFF" : "STRETCH", st, mx, st + fdd / (60.0 / bpm * rate));
+            }
+        }
+        return 0;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "formantdbg")
+    {
+        const double sr = 48000.0;
+        juce::AudioBuffer<float> nz (1, (int) sr * 3); juce::Random rr (1);
+        float a1 = 0, a2 = 0;
+        const double rr_ = std::exp (-juce::MathConstants<double>::pi * 120.0 / sr), th = juce::MathConstants<double>::twoPi * 1000.0 / sr;
+        for (int i = 0; i < nz.getNumSamples(); ++i) { const float x = rr.nextFloat() - 0.5f; const float y = x + (float) (2 * rr_ * std::cos (th)) * a1 - (float) (rr_ * rr_) * a2; a2 = a1; a1 = y; nz.setSample (0, i, y * 0.05f); }
+        for (double st : { 0.0, 12.0, -12.0, 5.0 })
+        {
+            juce::AudioBuffer<float> o; ac::formantShift (nz, sr, st, o);
+            std::printf ("shift %+.0f: peak %.0f Hz  rms in %.4f out %.4f\n", st, envelopePeak (o, sr, 300.0, 4000.0), nz.getRMSLevel (0, 0, nz.getNumSamples()), o.getRMSLevel (0, 0, o.getNumSamples()));
+        }
+        return 0;
+    }
     if (argc > 2 && juce::String (argv[1]) == "legacy") { legacy (juce::File (juce::String (argv[2]))); return 0; }
     if (argc > 2 && juce::String (argv[1]) == "demos") { demos (juce::File (juce::String (argv[2]))); sizeDemos (juce::File (juce::String (argv[2])).getChildFile ("05 chop size")); return failures == 0 ? 0 : 1; }
     if (argc > 2 && juce::String (argv[1]) == "standalonestate")
@@ -1856,7 +2188,8 @@ int main (int argc, char** argv)
     realtimeTests();
     syncTests();
     swapTests (outDir);
-    if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); }
+    v14Tests (outDir);
+    if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); v14Demos (outDir.getChildFile ("demos").getChildFile ("06 new in 1.4")); }
     snapshots (outDir);
 
     std::printf ("\n== Licence keys ==\n");

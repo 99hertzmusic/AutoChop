@@ -25,6 +25,11 @@ struct Snapshot : juce::ReferenceCountedObject
     std::vector<Slice> slices;
     int sliceSize = sizeSyllable;       // CHOP SIZE the slices were made at
     Pattern pattern;
+    std::vector<Pattern> fills;         // 1.4 FILLS: one-bar variations (see makeFills), made when the pattern changes
+    // 1.4 FORMANT: the loop with its formants moved, one per total pitch used (key = semitones x 4), on the
+    // buffer it was made from (base = the stretch tempo, or 0 for the original). Made in the background.
+    struct Variant { int key = 0; double base = 0.0; float shift = 0.0f; AudioData::Ptr data; };
+    std::vector<Variant> variants;
     double loopBpm = 120.0, detectedBpm = 0.0;
     int loopBeats = 4;
     float norm = 1.0f;                  // playback gain: loudest peak at -5 dBFS
@@ -45,6 +50,12 @@ struct EngineParams
     float move = 0.0f;      // % stutter movement (pan + volume on repeats), 0 = none
     int moveShape = moveAuto;
     float fade = 0.0f;      // % FADE: 0 = the 1.0 / 1.1 edges; up = softer, curved edges + chops ring into empty steps
+    // 1.4
+    float formant = 0.0f;   // semitones the formants move
+    bool chipmunk = true;   // formants follow the pitch (the classic pitched-up garage sound); off = natural voice
+    bool fills = false; int fillType = fillAuto, fillEvery = 4; bool fillHalf = true;
+    float random = 0.0f;    // % RANDOM
+    bool keyHold = false, keyChoke = true;
 };
 
 class ChopEngine
@@ -54,6 +65,12 @@ public:
     void reset();
     // Plays one slice now, whole (click a slice on the screen to hear it). Audio thread.
     void audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm);
+    // 1.4 PLAY ON KEYBOARD (audio thread): a key plays a slice (velocity 0..1); key up lets it go (HOLD mode).
+    void noteOn (const Snapshot* snap, const EngineParams& p, int slice, float velocity, int note, double bpm);
+    void noteOff (int note);
+    // Which formant shift a chop at this total pitch needs (0 = none), shared with the background renderer.
+    static float formantShiftFor (const EngineParams& p, double totalSemis) { return p.chipmunk ? p.formant : p.formant - (float) totalSemis; }
+    static int formantKey (double totalSemis) { return (int) std::lround (totalSemis * 4.0); }
     // Adds into nothing: writes n samples to L / R.
     void process (const Snapshot* snap, const EngineParams& p, float* L, float* R, int n,
                   double ppq, double bpm, bool playing);
@@ -77,6 +94,8 @@ private:
         float chokeStep = 0.0f, gateStep = 0.0f, endFade = 1.0f;   // this chop's own edges (FADE)
         bool curve = false;                         // equal-power (sine) edges instead of straight ones
         double startBeat = -1.0; juce::uint64 sig = 0;   // which chop this is, exactly (catch-up)
+        int note = -1;                              // KEYS: the key that plays it
+        bool tape = false; double tapeT = 0.0, tapeLen = 1.0;   // FILLS tape stop
         float gL = 1.0f, gR = 1.0f;                 // pan (exactly 1, 1 when centred)
         bool gater = false;                         // 1/32 volume chop (MOVE shape GATER)
         float gaterLow = 1.0f, gaterEnv = 1.0f;
@@ -84,7 +103,10 @@ private:
         juce::int64 age = 0;
     };
     // sub / nsub: which hit of a per-chop REPEAT this is (0 / 1 when the chop has no repeat).
-    void startVoice (const Snapshot& s, const EngineParams& p, int eventIndex, int sub, int nsub, double bpm);
+    void startVoice (const Snapshot& s, const EngineParams& p, int eventIndex, int sub, int nsub, double bpm,
+                     const Pattern* pat = nullptr, const Vary* vary = nullptr);
+    bool inFill (const EngineParams& p, double beat) const;
+    int fillIndex (const Snapshot& s, const EngineParams& p, juce::int64 bar) const;
     void startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks = 0,
                         juce::int64 elapsed = 0);
     // After an edit / a jump / starting mid-song: start the chop that should be sounding right now, part-way in,

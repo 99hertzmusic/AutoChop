@@ -209,7 +209,7 @@ public:
             auto r = b.getLocalBounds().toFloat().reduced (0.5f);
             const bool warnCol = (bool) b.getProperties()["warn"];
             const auto c = warnCol ? Pal::warn : Pal::accent;
-            g.setColour (c.withAlpha (over ? 0.22f : 0.12f));
+            g.setColour (c.withAlpha (b.getToggleState() ? 0.38f : (over ? 0.22f : 0.12f)));   // (a selected tab is lit)
             g.fillRoundedRectangle (r, r.getHeight() / 2);
             g.setColour (c.withAlpha (0.7f));
             g.drawRoundedRectangle (r, r.getHeight() / 2, 1.0f);
@@ -938,6 +938,12 @@ void ChopDisplay::paint (juce::Graphics& g)
         {
             g.setColour (Pal::accent.withAlpha (used[i] ? 0.95f : 0.45f));
             g.drawText (juce::String ((int) i + 1), juce::Rectangle<float> (x + 4.0f, waveArea.getY() - 2.0f, 20.0f, 11.0f), juce::Justification::centredLeft);
+            if (proc.keysMode() != ac::keysOff)   // PLAY ON KEYBOARD: which key plays it (C3 = slice 1)
+            {
+                g.setColour (Pal::level.withAlpha (0.8f));
+                g.drawText (juce::MidiMessage::getMidiNoteName (ac::keysBaseNote + (int) i, true, true, 3),
+                            juce::Rectangle<float> (x + 4.0f, waveArea.getBottom() - 12.0f, 30.0f, 11.0f), juce::Justification::centredLeft);
+            }
             lastLabel = x;
         }
     }
@@ -1406,7 +1412,7 @@ static constexpr int W = 1000, H = 620, padX = 44;
 
 AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
-      barKeys (P (p, "bars"), { "1", "2", "4" }),
+      barKeys (P (p, "bars"), { "1", "2", "4", "8" }),
       sizeKeys (P (p, "size"), { "SYL", "WORD", "PHRASE" }),
       syncKeys (P (p, "sync"), { "STRETCH", "VARI", "OFF" }),
       display (p), styleScreen (p), browser (p), chopPanel (p, display), dragTile (p), proPanel (p)
@@ -1513,6 +1519,46 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("space", "SPACE");
     addKnob ("mix", "MIX");
     addKnob ("move", "MOVE").slider.setTooltip ("Stutter movement: pans and fades the repeats (shape above)");
+    // ── 1.4 tabs: PITCH / VARY / KEYS ──
+    for (auto* name : { "SOUND", "PITCH", "VARY", "KEYS" })
+    {
+        auto* b = tabButtons.add (new juce::TextButton (name));
+        b->getProperties().set ("pill", true);
+        const int t = tabButtons.size() - 1;
+        b->onClick = [this, t] { showTab (t); };
+        addAndMakeVisible (b);
+    }
+    addKnob ("pitch", "PITCH", tabPitch).slider.setTooltip ("Pitch in semitones (fine steps: drag slowly)");
+    addKnob ("formant", "FORMANT", tabPitch).slider.setTooltip ("Moves the voice's character up or down without changing the note");
+    addKnob ("random", "RANDOM", tabVary).slider.setTooltip ("Changes a few chops a little each bar (the same way for the same bar)");
+    for (auto* b : { &chipmunkKey, &fillsKey, &chokeKey }) { b->setClickingTogglesState (false); addChildComponent (b); }
+    chipmunkAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "chipmunk", chipmunkKey);
+    fillsAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "fills", fillsKey);
+    chokeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "keyChoke", chokeKey);
+    chipmunkKey.setTooltip ("On: the voice goes up with the pitch (the garage chipmunk). Off: same voice, new note");
+    fillsKey.setTooltip ("A fill in the last bar (or half-bar) of every 4 or 8 bars");
+    chokeKey.setTooltip ("On: a new key cuts the last one. Off: keys ring together");
+    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" } })
+        b->onClick = [this, id = juce::String (id)]
+        {
+            proc.pushUndoNow();   // (UNDO first, then flip the switch)
+            auto* prm = proc.apvts.getParameter (id);
+            prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValue() > 0.5f ? 0.0f : 1.0f); prm->endChangeGesture();
+        };
+    fillTypeKeys = std::make_unique<SegmentControl> (P (p, "fillType"), juce::StringArray { "AUTO", "ROLL", "REV", "TAPE", "DROP", "RISE" });
+    fillEveryKeys = std::make_unique<SegmentControl> (P (p, "fillEvery"), juce::StringArray { "4", "8" });
+    fillLenKeys = std::make_unique<SegmentControl> (P (p, "fillLen"), juce::StringArray { "HALF", "BAR" });
+    keysModeKeys = std::make_unique<SegmentControl> (P (p, "keys"), juce::StringArray { "OFF", "KEYS", "KEYS+PATTERN" });
+    keyPlayKeys = std::make_unique<SegmentControl> (P (p, "keyPlay"), juce::StringArray { "ONE-SHOT", "HOLD" });
+    for (auto* sc : { fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get(), keysModeKeys.get(), keyPlayKeys.get() })
+    {
+        sc->gap = 4;
+        sc->onBeforePick = [this] { proc.pushUndoNow(); };
+        addChildComponent (sc);
+    }
+    sliceWavsButton.setTooltip ("Saves every slice as its own WAV in Music/99Hertz/AutoChop/Slices and shows the folder");
+    sliceWavsButton.onClick = [this] { exportSliceWavs(); };
+    addAndMakeVisible (sliceWavsButton);
 
     addChildComponent (proPanel);   // last, so it sits on top
     setSize (W, H);
@@ -1524,10 +1570,10 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
 
 AutoChopAudioProcessorEditor::~AutoChopAudioProcessorEditor() { setLookAndFeel (nullptr); }
 
-AutoChopAudioProcessorEditor::Knob& AutoChopAudioProcessorEditor::addKnob (const juce::String& id, const juce::String& label)
+AutoChopAudioProcessorEditor::Knob& AutoChopAudioProcessorEditor::addKnob (const juce::String& id, const juce::String& label, int tabIndex)
 {
     auto* k = knobs.add (new Knob());
-    k->label = label; k->paramId = id;
+    k->label = label; k->paramId = id; k->tab = tabIndex;
     auto& s = k->slider;
     s.setSliderStyle (juce::Slider::RotaryVerticalDrag);
     s.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -1576,14 +1622,31 @@ void AutoChopAudioProcessorEditor::resized()
     chopPanel.setBounds (secSound);
     const int D = 64, cy = 520, cell = 84;
     int i = 0;
-    for (auto* k : knobs) k->slider.setBounds (secSound.getX() + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
+    for (auto* k : knobs) if (k->tab == tabSound) k->slider.setBounds (secSound.getX() + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
+    // tabs in the section's title row
+    for (int t = 0; t < tabButtons.size(); ++t) tabButtons[t]->setBounds (secSound.getX() + t * 78, 453, 72, 18);
+    // PITCH tab: PITCH + FORMANT dials, CHIPMUNK
+    { int j = 0; for (auto* k : knobs) if (k->tab == tabPitch) k->slider.setBounds (secSound.getX() + 96 * j++ + 16, cy - D / 2, D, D); }
+    chipmunkKey.setBounds (secSound.getX() + 220, 492, 130, 44);
+    // VARY tab: FILLS on / type / every / length, then RANDOM
+    fillsKey.setBounds (secSound.getX(), 486, 80, 40);
+    fillTypeKeys->setBounds (secSound.getX() + 90, 486, 300, 40);
+    fillEveryKeys->setBounds (secSound.getX() + 400, 486, 80, 40);
+    fillLenKeys->setBounds (secSound.getX() + 490, 486, 110, 40);
+    { for (auto* k : knobs) if (k->tab == tabVary) k->slider.setBounds (secSound.getX() + 610, 482, 56, 56); }
+    // KEYS tab
+    keysModeKeys->setBounds (secSound.getX(), 486, 300, 40);
+    keyPlayKeys->setBounds (secSound.getX() + 310, 486, 190, 40);
+    chokeKey.setBounds (secSound.getX() + 510, 486, 90, 40);
+    showTab (tab);
     moveShapeButton.setBounds (secSound.getRight() - 4 - 112, 453, 112, 18);
 
     secSync = { 730, 452, W - padX - 730, 64 };
     syncKeys.setBounds (730, 474, W - padX - 730, 42);
     secExport = { 730, 528, W - padX - 730, 80 };
     dragTile.setBounds (730, 550, 142, 54);
-    saveButton.setBounds (880, 550, W - padX - 880, 54);
+    saveButton.setBounds (880, 550, W - padX - 880, 28);
+    sliceWavsButton.setBounds (880, 580, W - padX - 880, 28);
 
     proPanel.setBounds (getLocalBounds());
     renderBackground();
@@ -1686,11 +1749,35 @@ void AutoChopAudioProcessorEditor::stepStyle (int delta)
     pickStyle (ac::styleAtBrowseIndex ((ac::browseIndexOf (cur) + delta + ac::numStyles) % ac::numStyles));
 }
 
+void AutoChopAudioProcessorEditor::showTab (int t)
+{
+    tab = juce::jlimit (0, numTabs - 1, t);
+    const bool panelOpen = chopPanel.isVisible();
+    for (int i = 0; i < tabButtons.size(); ++i) { tabButtons[i]->setVisible (! panelOpen); tabButtons[i]->getProperties().set ("warn", false); tabButtons[i]->setToggleState (i == tab, juce::dontSendNotification); }
+    for (auto* k : knobs) k->slider.setVisible (! panelOpen && k->tab == tab);
+    moveShapeButton.setVisible (! panelOpen && tab == tabSound);
+    chipmunkKey.setVisible (! panelOpen && tab == tabPitch);
+    for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
+    for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
+    repaint (secSound.expanded (4));
+}
+
+void AutoChopAudioProcessorEditor::exportSliceWavs()
+{
+    if (! proc.unlocked.load()) { openPro ("START YOUR FREE TRIAL TO EXPORT"); return; }
+    juce::String err;
+    const auto dir = proc.exportSlices (err);
+    if (dir.isDirectory()) { flash ("SLICES SAVED TO MUSIC/99HERTZ/AUTOCHOP"); dir.revealToUser(); }
+    else flash (err, true);
+}
+
 void AutoChopAudioProcessorEditor::openChop()
 {
     if (chopPanel.eventIndex() < 0) return;
     for (auto* k : knobs) k->slider.setVisible (false);
     moveShapeButton.setVisible (false);
+    chopPanel.setVisible (true);
+    showTab (tab);
     chopPanel.setVisible (true);
     chopPanel.refresh();
     repaint (secSound);
@@ -1700,9 +1787,7 @@ void AutoChopAudioProcessorEditor::closeChop()
 {
     if (! chopPanel.isVisible()) return;
     chopPanel.setVisible (false);
-    for (auto* k : knobs) k->slider.setVisible (true);
-    moveShapeButton.setVisible (true);
-    repaint (secSound);
+    showTab (tab);
 }
 
 void AutoChopAudioProcessorEditor::showMoveMenu()
@@ -1825,8 +1910,14 @@ void AutoChopAudioProcessorEditor::timerCallback()
     if (! proc.unlocked.load() && ! shownLockedPanel) { proPanel.show ({}); shownLockedPanel = true; }
 
     auto v = [this] (const char* id) { return proc.apvts.getRawParameterValue (id)->load(); };
-    const int pitch = juce::roundToInt (v ("pitch"));
-    knob ("pitch")->value = (pitch > 0 ? "+" : "") + juce::String (pitch) + " ST";
+    const float pitch = v ("pitch");
+    const auto pitchText = std::abs (pitch) < 0.005f ? juce::String ("0 ST")
+                         : (pitch > 0 ? "+" : "") + juce::String (pitch, std::abs (pitch - std::round (pitch)) < 0.005f ? 0 : 2) + " ST";
+    for (auto* k : knobs) if (k->paramId == "pitch") k->value = pitchText;
+    const float fm = v ("formant");
+    knob ("formant")->value = std::abs (fm) < 0.005f ? juce::String ("0") : (fm > 0 ? "+" : "") + juce::String (fm, 1);
+    const int rnd = juce::roundToInt (v ("random"));
+    knob ("random")->value = rnd <= 0 ? juce::String ("OFF") : juce::String (rnd) + " %";
     const int tone = juce::roundToInt (v ("tone"));
     knob ("tone")->value = tone == 0 ? juce::String ("FLAT") : (tone < 0 ? "DARK " + juce::String (-tone) : "THIN " + juce::String (tone));
     const float sw = v ("swing");
@@ -1943,7 +2034,26 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (Pal::silkLo);
         g.drawText ("CHOP SIZE", zb.getX() - 6, zb.getBottom() + 4, zb.getWidth() + 12, 14, juce::Justification::centred);
     }
-    if (! chopPanel.isVisible()) title (secSound, "SOUND", on);
+    if (! chopPanel.isVisible())
+    {
+        // (the tabs are in the title row) + a line of help per tab
+        g.setFont (Fonts::silkMed (11.5f, 0.06f));
+        g.setColour (Pal::silkLo);
+        auto help = [&] (const juce::String& t, int) { g.drawFittedText (t, secSound.getX(), 592, secSound.getWidth(), 16, juce::Justification::centredLeft, 1, 0.9f); };
+        auto cap = [&] (juce::Component& c, const juce::String& t) { g.drawText (t, c.getX(), c.getBottom() + 3, c.getWidth(), 14, juce::Justification::centred); };
+        if (tab == tabPitch)
+            help ("CHIPMUNK ON: THE VOICE GOES UP WITH THE PITCH (GARAGE). OFF: SAME VOICE, NEW NOTE. FORMANT: A BIGGER OR SMALLER VOICE.", 0);
+        if (tab == tabVary)
+        {
+            cap (fillsKey, "ON / OFF"); cap (*fillTypeKeys, "FILL"); cap (*fillEveryKeys, "EVERY (BARS)"); cap (*fillLenKeys, "LENGTH");
+            help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP OR RISE AT THE END OF EVERY 4 OR 8 BARS. RANDOM: SMALL CHANGES, THE SAME EVERY TIME.", 0);
+        }
+        if (tab == tabKeys)
+        {
+            cap (*keysModeKeys, "PLAY ON KEYBOARD"); cap (*keyPlayKeys, "KEY"); cap (chokeKey, "");
+            help ("C3 PLAYS SLICE 1, C#3 SLICE 2... (VELOCITY = VOLUME). BELOW C3 TRANSPOSES (C2 = NONE). KEYS STOPS THE PATTERN; KEYS+PATTERN PLAYS BOTH.", 0);
+        }
+    }
     title (secSync, "TEMPO SYNC", on);
     title (secExport, "EXPORT", on);
 

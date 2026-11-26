@@ -198,6 +198,7 @@ public:
     // Test hooks (UI snapshots).
     void showBrowser (bool b) { browser.setVisible (b); if (b) browser.toFront (false); }
     void openChopAt (int eventIndex) { display.selectEvent (eventIndex); openChop(); }
+    void showTabForTest (int t) { showTab (t); }
 
 private:
     struct Knob
@@ -205,8 +206,18 @@ private:
         juce::Slider slider;
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
         juce::String label, paramId, value;
+        int tab = 0;   // 0 SOUND, 1 PITCH, 2 VARY
     };
-    Knob& addKnob (const juce::String& id, const juce::String& label);
+    Knob& addKnob (const juce::String& id, const juce::String& label, int tab = 0);
+    // 1.4: the bottom-left panel has tabs, so the main view stays as it was.
+    enum Tab { tabSound = 0, tabPitch, tabVary, tabKeys, numTabs };
+    void showTab (int t);
+    int tab = tabSound;
+    juce::OwnedArray<juce::TextButton> tabButtons;
+    juce::TextButton chipmunkKey { "CHIPMUNK" }, fillsKey { "FILLS" }, chokeKey { "CHOKE" }, sliceWavsButton { "SLICES" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> chipmunkAtt, fillsAtt, chokeAtt;
+    std::unique_ptr<SegmentControl> fillTypeKeys, fillEveryKeys, fillLenKeys, keysModeKeys, keyPlayKeys;
+    void exportSliceWavs();
     Knob* knob (const juce::String& id);
     void renderBackground();
     void updateLicence();

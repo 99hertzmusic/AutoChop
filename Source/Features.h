@@ -135,13 +135,26 @@ inline MoveProfile moveProfile (int s)
     return v[s >= 0 && s < numStyles ? s : 0];
 }
 
+// ── 1.4: FILLS (an option, off by default) ───────────────────────────────────
+// Every 4 or 8 bars (host bars), the last bar or half-bar plays a variation instead of the pattern.
+enum FillType { fillAuto = 0, fillRoll, fillReverse, fillTape, fillDrop, fillRise, numFillTypes };
+inline const char* fillName (int f) { static const char* n[] = { "AUTO", "ROLL", "REVERSE", "TAPE STOP", "DROP", "RISE" }; return n[f >= 0 && f < numFillTypes ? f : 0]; }
+inline constexpr int numFillKinds = numFillTypes - 1;   // the real ones (AUTO picks one per fill)
+
+// ── 1.4: PLAY ON KEYBOARD ─────────────────────────────────────────────────────
+// KEYS off: as before, a held note transposes (C3 = no change). KEYS on: C3 up plays slice 1, 2, 3...;
+// notes below C3 transpose (C2 = no change).
+enum KeysMode { keysOff = 0, keysOnly, keysPlus, numKeysModes };
+inline const char* keysName (int k) { static const char* n[] = { "OFF", "KEYS", "KEYS + PATTERN" }; return n[k >= 0 && k < numKeysModes ? k : 0]; }
+inline constexpr int keysBaseNote = 60;   // C3 (Logic / Ableton naming)
+
 // Per-chop REPEAT (chop controls): re-trigger the chop at this rate for its whole length.
 enum Roll { rollOff = 0, roll16, roll32, roll16T, numRolls };
 inline const char* rollName (int r) { static const char* n[] = { "OFF", "1/16", "1/32", "1/16T" }; return n[r >= 0 && r < numRolls ? r : 0]; }
 inline int rollTicks (int r) { static const int t[] = { 0, 12, 6, 8 }; return t[r >= 0 && r < numRolls ? r : 0]; }   // 48 ticks per beat
 
-inline constexpr int numBarChoices = 3;
-inline constexpr int barChoices[numBarChoices] = { 1, 2, 4 };
+inline constexpr int numBarChoices = 4;
+inline constexpr int barChoices[numBarChoices] = { 1, 2, 4, 8 };   // 8 added in 1.4
 inline int barsFor (int idx) { return barChoices[idx >= 0 && idx < numBarChoices ? idx : 0]; }
 inline constexpr int defaultBarsIdx = 1;   // 2 bars
 

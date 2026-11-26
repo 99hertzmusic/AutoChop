@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <complex>
 #include <numeric>
 #include <regex>
 
@@ -470,7 +471,7 @@ Pattern Pattern::fromString (const juce::String& str)
     const bool v2 = parts.size() >= 7 && parts[0] == "2";
     if (! v2 && (parts.size() < 6 || parts[0] != "1")) { p.bars = 0; return p; }
     p.style = juce::jlimit (0, numStyles - 1, parts[1].getIntValue());
-    p.bars = juce::jlimit (1, 4, parts[2].getIntValue());
+    p.bars = juce::jlimit (1, 8, parts[2].getIntValue());
     p.seed = (uint32_t) parts[3].getLargeIntValue();
     p.numSlices = parts[4].getIntValue();
     p.edited = v2 && (parts[5].getIntValue() & 1) != 0;
@@ -540,7 +541,7 @@ void tidyPattern (Pattern& p, int numSlices)
 Pattern resizePattern (const Pattern& p, int bars)
 {
     Pattern r = p;
-    r.bars = bars >= 4 ? 4 : (bars >= 2 ? 2 : 1);
+    r.bars = bars >= 8 ? 8 : (bars >= 4 ? 4 : (bars >= 2 ? 2 : 1));
     r.events.clear();
     const int oldLen = p.lengthTicks(), newLen = r.lengthTicks();
     for (int base = 0; base < newLen; base += oldLen)
@@ -1305,7 +1306,7 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
 {
     Pattern p;
     p.style = juce::jlimit (0, numStyles - 1, style);
-    p.bars = bars >= 4 ? 4 : (bars >= 2 ? 2 : 1);
+    p.bars = bars >= 8 ? 8 : (bars >= 4 ? 4 : (bars >= 2 ? 2 : 1));
     p.seed = seed;
     p.numSlices = (int) slices.size();
     if (slices.empty() || sr <= 0) return p;
@@ -1659,5 +1660,128 @@ Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr
     fresh.edited = true;
     annotateRepeats (fresh);
     return fresh;
+}
+
+// ── 1.4: FILLS ────────────────────────────────────────────────────────────────
+std::vector<Pattern> makeFills (const Pattern& p, const std::vector<Slice>& slices, double sr)
+{
+    std::vector<Pattern> out;
+    const int lastBar = (p.bars - 1) * ticksPerBar;
+    // the hook: the slice the pattern plays most
+    std::map<int, int> n;
+    for (auto& e : p.events) ++n[e.slice];
+    int hook = slices.empty() ? 0 : hookSlice (slices, sr);
+    int best = 0; for (auto& [k, c] : n) if (c > best) { best = c; hook = k; }
+    for (int type = 1; type < numFillTypes; ++type)
+        for (int half = 0; half < 2; ++half)
+        {
+            Pattern f; f.style = p.style; f.bars = 1; f.seed = p.seed; f.numSlices = p.numSlices; f.words = p.words;
+            const int from = half ? ticksPerBar / 2 : 0;
+            std::vector<Event> region;
+            for (auto e : p.events)
+                if (e.tick >= lastBar + from && e.tick < lastBar + ticksPerBar) { e.tick -= lastBar; e.locked = false; region.push_back (e); }
+            switch (type)
+            {
+                case fillRoll:
+                {
+                    const int n32 = (ticksPerBar - from) / 6;
+                    for (int j = 0; j < n32; ++j)
+                    {
+                        Event e; e.tick = from + j * 6; e.len = 5; e.slice = hook; e.level = 55 + 45 * j / juce::jmax (1, n32 - 1);
+                        f.events.push_back (e);
+                    }
+                    break;
+                }
+                case fillReverse: for (auto e : region) { e.reverse = ! e.reverse; f.events.push_back (e); } break;
+                case fillTape:
+                {
+                    Event e = region.empty() ? Event() : region.front();
+                    if (region.empty()) e.slice = hook;
+                    e.tick = from; e.len = ticksPerBar - from; e.tape = true; e.roll = rollOff;
+                    f.events.push_back (e);
+                    break;
+                }
+                case fillDrop: break;   // silence: the drop
+                case fillRise:
+                    for (auto e : region) { e.semis = juce::jlimit (-24, 24, e.semis + juce::jmin (12, (e.tick - from) / ticksPerStep)); f.events.push_back (e); }
+                    break;
+                default: break;
+            }
+            tidyPattern (f, p.numSlices);
+            out.push_back (f);
+        }
+    return out;
+}
+
+// ── 1.4: RANDOM ───────────────────────────────────────────────────────────────
+Vary varyChop (const Pattern& p, int k, juce::int64 bar, float amount)
+{
+    Vary v;
+    if (amount <= 0.0f || k < 0 || k >= (int) p.events.size() || p.events[(size_t) k].locked) return v;
+    const auto& e = p.events[(size_t) k];
+    Rng r ((uint64_t) p.seed * 2654435761ull ^ (uint64_t) bar * 40503ull ^ (uint64_t) (e.tick + 1) * 977ull);
+    const double a = juce::jlimit (0.0, 1.0, (double) amount / 100.0);
+    if (r.chance (0.10 * a)) { v.skip = true; return v; }
+    if (r.chance (0.25 * a) && p.events.size() > 1)   // another slice the pattern plays (no allocation: this runs on the audio thread)
+        v.slice = p.events[(size_t) r.below ((int) p.events.size())].slice;
+    if (e.len >= ticksPerStep && e.roll == rollOff && r.chance (0.12 * a)) v.rollSubs = juce::jlimit (2, 4, e.len / 6);
+    if (r.chance (0.08 * a)) v.semis = r.chance (0.5) ? 12 : -12;
+    v.pan = (int) std::lround ((r.uniform() * 2.0 - 1.0) * 35.0 * a);
+    return v;
+}
+
+// ── 1.4: FORMANT (cepstral envelope warp, STFT 2048 / hop 512) ────────────────
+void formantShift (const juce::AudioBuffer<float>& in, double sr, double semitones, juce::AudioBuffer<float>& out)
+{
+    const int n = in.getNumSamples(), ch = in.getNumChannels();
+    out.setSize (ch, n, false, true, true);
+    out.clear();
+    if (std::abs (semitones) < 1.0e-3 || n < 4096) { out.makeCopyOf (in); return; }
+    constexpr int order = 11, N = 1 << order, hop = N / 4;
+    juce::dsp::FFT fft (order);
+    std::vector<float> win ((size_t) N);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) N);
+    const double alpha = std::pow (2.0, semitones / 12.0);
+    const int lifter = juce::jlimit (12, 200, (int) (sr * 0.0012));   // ~1.2 ms quefrency: the envelope, not the harmonics
+    std::vector<std::complex<float>> X ((size_t) N), C ((size_t) N), tmp ((size_t) N);
+    std::vector<float> logMag ((size_t) N), env ((size_t) N), norm ((size_t) n + N, 0.0f);
+    for (int start = -N + hop; start < n; start += hop)
+        for (int i = 0; i < N; ++i) { const int k = start + i; if (k >= 0 && k < n) norm[(size_t) k] += win[(size_t) i] * win[(size_t) i]; }
+    for (int c = 0; c < ch; ++c)
+    {
+        const float* x = in.getReadPointer (c);
+        float* y = out.getWritePointer (c);
+        for (int start = -N + hop; start < n; start += hop)
+        {
+            for (int i = 0; i < N; ++i) { const int k = start + i; tmp[(size_t) i] = { (k >= 0 && k < n ? x[k] : 0.0f) * win[(size_t) i], 0.0f }; }
+            fft.perform (tmp.data(), X.data(), false);
+            for (int i = 0; i < N; ++i) logMag[(size_t) i] = std::log (std::abs (X[(size_t) i]) + 1.0e-9f);
+            for (int i = 0; i < N; ++i) tmp[(size_t) i] = { logMag[(size_t) i], 0.0f };
+            fft.perform (tmp.data(), C.data(), true);                       // real cepstrum
+            for (int i = 0; i < N; ++i) if (i > lifter && i < N - lifter) C[(size_t) i] = 0.0f;
+            fft.perform (C.data(), tmp.data(), false);                      // smoothed log envelope
+            for (int i = 0; i < N; ++i) env[(size_t) i] = tmp[(size_t) i].real();   // (JUCE's inverse FFT is scaled 1/N, so inverse + forward = identity)
+            auto envAt = [&] (double bin)
+            {
+                bin = juce::jlimit (0.0, (double) (N / 2), bin);
+                const int b0 = (int) bin; const float t = (float) (bin - b0);
+                return env[(size_t) b0] + (env[(size_t) juce::jmin (N / 2, b0 + 1)] - env[(size_t) b0]) * t;
+            };
+            for (int i = 0; i <= N / 2; ++i)
+            {
+                const float gainLog = envAt (i / alpha) - env[(size_t) i];
+                const float g = std::exp (juce::jlimit (-6.0f, 6.0f, gainLog));
+                X[(size_t) i] *= g;
+                if (i > 0 && i < N / 2) X[(size_t) (N - i)] = std::conj (X[(size_t) i]);
+            }
+            fft.perform (X.data(), tmp.data(), true);
+            for (int i = 0; i < N; ++i)
+            {
+                const int k = start + i;
+                if (k >= 0 && k < n) y[k] += tmp[(size_t) i].real() * win[(size_t) i];
+            }
+        }
+        for (int k = 0; k < n; ++k) y[k] /= juce::jmax (1.0e-3f, norm[(size_t) k]);
+    }
 }
 } // namespace ac

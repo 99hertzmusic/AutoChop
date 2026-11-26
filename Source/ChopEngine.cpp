@@ -42,18 +42,66 @@ float ChopEngine::read (const juce::AudioBuffer<float>& b, int ch, double pos)
     return ((c3 * t + c2) * t + c1) * t + x1;
 }
 
-void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, int sub, int nsub, double bpm)
+void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, int sub, int nsub, double bpm, const Pattern* pat, const Vary* vary)
 {
-    const auto& e = s.pattern.events[(size_t) idx];
+    const Pattern& pt = pat != nullptr ? *pat : s.pattern;
+    Event e = pt.events[(size_t) idx];
+    if (vary != nullptr)   // RANDOM: this bar's small change
+    {
+        if (vary->slice >= 0) e.slice = vary->slice;
+        e.semis = juce::jlimit (-24, 24, e.semis + vary->semis);
+        if (vary->pan != 0) e.pan = juce::jlimit (-100, 100, e.pan + vary->pan);
+        if (vary->rollSubs > 1 && e.roll == rollOff) e.roll = roll32;
+    }
     if (nsub > 1) startVoiceFor (s, p, e, sub, nsub, rollTicks (e.roll), bpm);
     else
     {
         // FADE lets a chop ring on through empty steps, up to the next chop.
-        const auto& ev = s.pattern.events;
-        const int next = idx + 1 < (int) ev.size() ? ev[(size_t) idx + 1].tick : s.pattern.lengthTicks() + (ev.empty() ? 0 : ev[0].tick);
+        const auto& ev = pt.events;
+        const int next = idx + 1 < (int) ev.size() ? ev[(size_t) idx + 1].tick : pt.lengthTicks() + (ev.empty() ? 0 : ev[0].tick);
         startVoiceFor (s, p, e, e.rep, e.run, e.len, bpm, next - e.tick);
     }
-    currentEvent = idx;
+    if (pat == nullptr) currentEvent = idx;
+}
+
+bool ChopEngine::inFill (const EngineParams& p, double beat) const
+{
+    if (! p.fills) return false;
+    const double bar = std::floor (beat / 4.0 + 1.0e-9);
+    if (std::fmod (bar + 1.0, (double) juce::jmax (1, p.fillEvery)) != 0.0 || bar < 0.0) return false;
+    return beat - bar * 4.0 >= (p.fillHalf ? 2.0 : 0.0) - 1.0e-9;
+}
+
+int ChopEngine::fillIndex (const Snapshot& s, const EngineParams& p, juce::int64 bar) const
+{
+    int type = p.fillType;
+    if (type <= fillAuto || type >= numFillTypes)   // AUTO: a different fill each time, the same for the same bar
+        type = 1 + (int) (((juce::uint64) bar * 2654435761ull ^ (juce::uint64) s.pattern.seed) % (juce::uint64) numFillKinds);
+    const int idx = (type - 1) * 2 + (p.fillHalf ? 1 : 0);
+    return idx < (int) s.fills.size() ? idx : -1;
+}
+
+void ChopEngine::noteOn (const Snapshot* snap, const EngineParams& p, int slice, float velocity, int note, double bpm)
+{
+    if (snap == nullptr || ! snap->hasAudio() || slice < 0 || slice >= (int) snap->slices.size()) return;
+    if (! p.keyChoke)   // (with CHOKE on, startVoiceFor's hand-over fades the last chop as usual)
+        for (auto& v : voices) v.chokeStep = v.active ? 0.0f : v.chokeStep;
+    Event e;
+    e.slice = slice;
+    e.level = juce::jlimit (1, 100, (int) std::lround (velocity * 100.0f));
+    const auto& sl = snap->slices[(size_t) slice];
+    const double secs = sl.length() / juce::jmax (1.0, snap->source->rate);
+    const double b = juce::jlimit (20.0, 400.0, bpm);
+    e.len = p.keyHold ? 16 * ticksPerBar : juce::jlimit (3, 8 * ticksPerBeat, (int) std::ceil (secs * b / 60.0 * ticksPerBeat) + 1);
+    EngineParams q = p; q.gate = 100.0f; q.move = 0.0f;
+    startVoiceFor (*snap, q, e, 0, 1, e.len, b);
+    for (auto& v : voices) if (v.active && ! v.releasing && v.age == voiceCounter) v.note = note;
+}
+
+void ChopEngine::noteOff (int note)
+{
+    for (auto& v : voices)
+        if (v.active && v.note == note && ! v.releasing) { v.releasing = true; v.relStep = juce::jmax (v.gateStep, 1.0e-6f); v.note = -1; }
 }
 
 void ChopEngine::audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm)
@@ -85,6 +133,7 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
         if (v.active)
         {
             const float step = v.chokeStep;   // each chop's own hand-over fade (3 ms at FADE 0, as 1.0)
+            if (step <= 0.0f) continue;         // (KEYS with CHOKE off: notes ring on together)
             if (! v.releasing || v.relStep < step) { v.releasing = true; v.relStep = step; }
         }
 
@@ -96,6 +145,19 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
     v->data = d;
     v->a = sl.start * f; v->b = juce::jmax (v->a + 2.0, sl.end * f);
     v->dir = e.reverse ? -1 : 1;
+    // FORMANT: use the background-rendered copy with the formants moved for this pitch (if it's ready).
+    {
+        const double total = e.semis + (double) p.pitch + p.transpose;
+        if (std::abs (formantShiftFor (p, total)) > 0.01f)
+        {
+            const int key = formantKey (total);
+            const double base = useStretch ? s.stretchedBpm : 0.0;
+            for (auto& vr : s.variants)
+                if (vr.key == key && vr.base == base && vr.data != nullptr && vr.data->buf.getNumSamples() == d->buf.getNumSamples()
+                    && std::abs (vr.shift - formantShiftFor (p, total)) < 0.01f)
+                { d = vr.data.get(); v->data = d; break; }
+        }
+    }
     double rate = d->rate / sr;
     if (useStretch) { if (s.stretchedBpm != bpm) rate *= bpm / s.stretchedBpm; }
     else if (p.sync == syncVari || p.sync == syncStretch) rate *= bpm / juce::jmax (1.0, s.loopBpm);
@@ -170,6 +232,8 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
     }
     v->age = ++voiceCounter;
     v->startBeat = nextStartBeat; v->sig = chopSig (e, rep, run, gateTicks, ringTicks);
+    v->note = -1;
+    v->tape = e.tape; v->tapeT = 0.0; v->tapeLen = juce::jmax (1.0, (double) v->gateLeft);
     nextStartBeat = -1.0;
     if (elapsed > 0)   // catch-up: already this far into the chop
     {
@@ -213,6 +277,9 @@ void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, 
             const auto& x = ev[(size_t) k];
             const int rt = rollTicks (x.roll);
             const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;
+            const double e0 = c * loopBeats + tickToBeats (x.tick, p.swing);
+            if (p.fills && inFill (p, e0)) continue;
+            if (p.random > 0.0f && varyChop (s.pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random).skip) continue;
             for (int sub = 0; sub < nsub; ++sub)
             {
                 const double eb = c * loopBeats + tickToBeats (x.tick + sub * rt, p.swing);
@@ -247,7 +314,14 @@ void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, 
     // The chop started on the first sample at / after its beat: count whole samples from there (as if it had played).
     const auto elapsed = (juce::int64) std::floor ((now - bestStart) / bps + 1.0e-6);
     if (elapsed <= 0) return;
-    const auto& e = ev[(size_t) best];
+    Event e = ev[(size_t) best];
+    if (p.random > 0.0f)
+    {
+        const auto vy = varyChop (s.pattern, best, (juce::int64) std::floor ((bestStart - (bestN > 1 ? bestSub * rollTicks (e.roll) / (double) ticksPerBeat : 0.0)) / 4.0 + 1.0e-9), p.random);
+        if (vy.slice >= 0) e.slice = vy.slice;
+        e.semis = juce::jlimit (-24, 24, e.semis + vy.semis);
+        if (vy.pan != 0) e.pan = juce::jlimit (-100, 100, e.pan + vy.pan);
+    }
     nextStartBeat = bestStart;
     if (bestN > 1) startVoiceFor (s, p, e, bestSub, bestN, rollTicks (e.roll), bpm, 0, elapsed);
     else
@@ -309,7 +383,13 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
             const float r = b.getNumChannels() > 1 ? read (b, 1, v.pos) : l;
             if (v.gL == 1.0f && v.gR == 1.0f) { cl += l * g; cr += r * g; }   // centred: exactly as 1.0 did
             else { cl += l * (g * v.gL); cr += r * (g * v.gR); }
-            v.pos += v.rate * v.dir;
+            if (v.tape)   // FILLS tape stop: the speed falls to nothing over the fill
+            {
+                const double k = juce::jmax (0.0, 1.0 - v.tapeT / v.tapeLen);
+                v.tapeT += 1.0;
+                v.pos += v.rate * k * k * v.dir;
+            }
+            else v.pos += v.rate * v.dir;
         }
 
         sMix += (mixT - sMix) * smooth;
@@ -408,39 +488,68 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
             const auto& ev = snap->pattern.events;
             const double loopBeats = snap->pattern.bars * 4.0;
             const double lo = anchorPpq + (double) sinceAnchor * bps, hi = anchorPpq + (double) (sinceAnchor + m) * bps;
-            struct Trig { int at, event, sub, nsub; };
+            // src: -1 = the pattern, else a FILLS pattern. vary: RANDOM's change for this bar (if any).
+            struct Trig { int at, event, sub, nsub, src; double beat; Vary vary; bool varied; };
             std::array<Trig, 96> trig;
             int nt = 0;
             for (double c = std::floor ((lo - bps) / loopBeats); c <= std::floor (hi / loopBeats) && nt < (int) trig.size(); c += 1.0)
                 for (int k = 0; k < (int) ev.size() && nt < (int) trig.size(); ++k)
                 {
                     const auto& x = ev[(size_t) k];
-                    const int rt = rollTicks (x.roll);
-                    const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;   // per-chop REPEAT
+                    const double e0 = c * loopBeats + tickToBeats (x.tick, p.swing);
+                    if (p.fills && inFill (p, e0)) continue;                 // the fill plays here instead
+                    Vary vy; bool varied = false;
+                    if (p.random > 0.0f)
+                    {
+                        vy = varyChop (snap->pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random);
+                        varied = true;
+                        if (vy.skip) continue;
+                    }
+                    const int rt = varied && vy.rollSubs > 1 && x.roll == rollOff ? rollTicks (roll32) : rollTicks (x.roll);
+                    const int nsub = rt > 0 ? (varied && vy.rollSubs > 1 && x.roll == rollOff ? vy.rollSubs : juce::jmax (1, x.len / rt)) : 1;   // per-chop REPEAT
                     for (int sub = 0; sub < nsub && nt < (int) trig.size(); ++sub)
                     {
                         const double e = c * loopBeats + tickToBeats (x.tick + sub * rt, p.swing);
                         const auto at = (juce::int64) std::ceil ((e - anchorPpq) / bps - 1.0e-6);
                         if (at >= sinceAnchor && at < sinceAnchor + m)
                         {
-                            trig[(size_t) nt++] = { (int) (at - sinceAnchor), k, sub, nsub };
+                            trig[(size_t) nt++] = { (int) (at - sinceAnchor), k, sub, nsub, -1, e, vy, varied };
                             if (log != nullptr && sub == 0) log->push_back ({ totalSamples + (at - sinceAnchor), k, e });
                         }
                     }
                 }
+            if (p.fills && ! snap->fills.empty())   // FILLS: the variation in the last bar / half-bar of every 4th or 8th bar
+                for (double bar = std::floor ((lo - bps) / 4.0); bar <= std::floor (hi / 4.0) && nt < (int) trig.size(); bar += 1.0)
+                {
+                    if (! inFill (p, bar * 4.0 + 3.999)) continue;
+                    const int fi = fillIndex (*snap, p, (juce::int64) bar);
+                    if (fi < 0) continue;
+                    const auto& fe = snap->fills[(size_t) fi].events;
+                    for (int k = 0; k < (int) fe.size() && nt < (int) trig.size(); ++k)
+                    {
+                        const auto& x = fe[(size_t) k];
+                        const int rt = rollTicks (x.roll);
+                        const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;
+                        for (int sub = 0; sub < nsub && nt < (int) trig.size(); ++sub)
+                        {
+                            const double e = bar * 4.0 + tickToBeats (x.tick + sub * rt, p.swing);
+                            if (! inFill (p, e)) continue;
+                            const auto at = (juce::int64) std::ceil ((e - anchorPpq) / bps - 1.0e-6);
+                            if (at >= sinceAnchor && at < sinceAnchor + m)
+                                trig[(size_t) nt++] = { (int) (at - sinceAnchor), k, sub, nsub, fi, e, Vary(), false };
+                        }
+                    }
+                }
             std::sort (trig.begin(), trig.begin() + nt, [] (const Trig& x, const Trig& y)
-                       { return x.at != y.at ? x.at < y.at : (x.event != y.event ? x.event < y.event : x.sub < y.sub); });
+                       { return x.at != y.at ? x.at < y.at : (x.src != y.src ? x.src < y.src : (x.event != y.event ? x.event < y.event : x.sub < y.sub)); });
             int cur = 0;
             for (int t = 0; t < nt; ++t)
             {
                 renderSpan (snap, p, l, r, cur, trig[(size_t) t].at, bpm);
                 cur = trig[(size_t) t].at;
-                {
-                    const auto& x = snap->pattern.events[(size_t) trig[(size_t) t].event];
-                    const double cyc = std::floor ((anchorPpq + (double) (sinceAnchor + cur) * bps + 1.0e-9) / loopBeats);
-                    nextStartBeat = cyc * loopBeats + tickToBeats (x.tick + trig[(size_t) t].sub * rollTicks (x.roll), p.swing);
-                }
-                startVoice (*snap, p, trig[(size_t) t].event, trig[(size_t) t].sub, trig[(size_t) t].nsub, bpm);
+                const auto& tg = trig[(size_t) t];
+                nextStartBeat = tg.beat;
+                startVoice (*snap, p, tg.event, tg.sub, tg.nsub, bpm, tg.src >= 0 ? &snap->fills[(size_t) tg.src] : nullptr, tg.varied ? &tg.vary : nullptr);
             }
             renderSpan (snap, p, l, r, cur, m, bpm);
             sinceAnchor += m;

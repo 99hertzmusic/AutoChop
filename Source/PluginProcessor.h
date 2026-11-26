@@ -150,11 +150,24 @@ private:
     ac::EngineParams readParams() const;
     friend class StretchWorker;
     void runStretch();
+public:
+    // 1.4 FORMANT: makes the formant-moved copies the current pattern + PITCH need (background thread; tests call it).
+    bool ensureVariants();
+    // 1.4 EXPORT SLICES: every slice as its own WAV in Music/99Hertz/AutoChop/Slices/<vocal>/ (returns the folder).
+    juce::File exportSlices (juce::String& error, const juce::File& baseFolder = {});
+    int keysMode() const { return juce::jlimit (0, ac::numKeysModes - 1, (int) pKeys->load()); }
+private:
 
     std::atomic<float>* pStyle = nullptr; std::atomic<float>* pBars = nullptr; std::atomic<float>* pPitch = nullptr;
     std::atomic<float>* pTone = nullptr; std::atomic<float>* pSwing = nullptr; std::atomic<float>* pGate = nullptr;
     std::atomic<float>* pSpace = nullptr; std::atomic<float>* pMix = nullptr; std::atomic<float>* pSync = nullptr;
     std::atomic<float>* pMove = nullptr; std::atomic<float>* pMoveShape = nullptr; std::atomic<float>* pSize = nullptr; std::atomic<float>* pFade = nullptr;
+    // 1.4
+    std::atomic<float>* pFormant = nullptr; std::atomic<float>* pChipmunk = nullptr; std::atomic<float>* pFills = nullptr;
+    std::atomic<float>* pFillType = nullptr; std::atomic<float>* pFillEvery = nullptr; std::atomic<float>* pFillLen = nullptr;
+    std::atomic<float>* pRandom = nullptr; std::atomic<float>* pKeys = nullptr; std::atomic<float>* pKeyPlay = nullptr; std::atomic<float>* pKeyChoke = nullptr;
+    struct KeyEvent { int at, note; float velocity; bool on; };
+    std::array<KeyEvent, 128> keyEvents {};
     int sizeParam() const { return juce::jlimit (0, ac::numSizes - 1, (int) pSize->load()); }
 
     // UNDO / REDO history (message thread, under editLock): the whole snapshot (audio is shared, not copied)
