@@ -455,7 +455,7 @@ double tickToBeats (double tick, float swingPercent)
 juce::String Pattern::toString() const
 {
     juce::String s;
-    s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << (edited ? 1 : 0) << "|";
+    s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << ((edited ? 1 : 0) | (words ? 2 : 0)) << "|";
     for (auto& e : events)
         s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level
           << "," << e.pan << "," << e.roll << "," << e.offset << ";";
@@ -473,7 +473,8 @@ Pattern Pattern::fromString (const juce::String& str)
     p.bars = juce::jlimit (1, 4, parts[2].getIntValue());
     p.seed = (uint32_t) parts[3].getLargeIntValue();
     p.numSlices = parts[4].getIntValue();
-    p.edited = v2 && parts[5].getIntValue() != 0;
+    p.edited = v2 && (parts[5].getIntValue() & 1) != 0;
+    p.words = v2 && (parts[5].getIntValue() & 2) != 0;
     for (auto& ev : juce::StringArray::fromTokens (parts[v2 ? 6 : 5], ";", ""))
     {
         auto f = juce::StringArray::fromTokens (ev, ",", "");
@@ -499,8 +500,9 @@ void annotateRepeats (Pattern& p)
     auto& ev = p.events;
     for (size_t i = 0; i < ev.size(); ++i)
     {
+        const int maxGap = p.words ? ticksPerBeat : ticksPerStep;   // a word said again within a beat is a repeat
         const bool cont = i > 0 && ev[i].slice == ev[i - 1].slice && ev[i].reverse == ev[i - 1].reverse
-                          && ev[i].tick - ev[i - 1].tick <= ticksPerStep && ev[i - 1].roll == rollOff && ev[i].roll == rollOff;
+                          && ev[i].tick - ev[i - 1].tick <= maxGap && ev[i - 1].roll == rollOff && ev[i].roll == rollOff;
         ev[i].rep = cont ? ev[i - 1].rep + 1 : 0;
     }
     for (size_t i = ev.size(); i-- > 0;)
@@ -1174,9 +1176,131 @@ std::vector<Bar> gen_trap (Gen& g, int bars)
     const Bar a = make (false), b = make (g.rng.chance (0.6)), end = make (true);
     return arrange (a, b, end, bars);
 }
+
+// ── WORD / PHRASE patterns (1.3): whole words on longer steps, repeated 2-4 times, call + response,
+// each chop rings for its own length; rolls only as an accent at the end of a phrase.
+struct WordHit { int step, len, word, semis; };
+using WordBar = std::vector<WordHit>;
+
+Bar wordBar (const WordBar& t, const std::vector<int>& words, bool phrase)
+{
+    Bar b;
+    for (auto& h : t)
+    {
+        const int st = phrase ? h.step : h.step, ln = phrase ? h.len : h.len;
+        b.push_back (ev (st * ticksPerStep, ln * ticksPerStep, words[(size_t) juce::jlimit (0, (int) words.size() - 1, h.word)], h.semis, false,
+                         st % 4 == 0 ? 100 : 90));
+    }
+    std::sort (b.begin(), b.end(), [] (const Event& x, const Event& y) { return x.tick < y.tick; });
+    for (size_t i = 0; i < b.size(); ++i)   // ring until the next word (the slice's own end fades it sooner)
+    {
+        const int next = i + 1 < b.size() ? b[i + 1].tick : ticksPerBar;
+        b[i].len = juce::jlimit (6, ticksPerBar, juce::jmin (b[i].len, next - b[i].tick));
+    }
+    return b;
+}
+
+std::vector<Bar> gen_words (Gen& g, int bars, int style, bool phrase)
+{
+    auto pal = g.palette (3, true);   // the strongest LONG slices: the hook words
+    const int A = pal[0], B = pal.size() > 1 ? pal[1] : pal[0], C = pal.size() > 2 ? pal[2] : B;
+    const std::vector<int> words { A, B, C };
+    enum Fam { house, stutter, garage, club, melodic };
+    Fam fam = house;
+    switch (style)
+    {
+        case stutterHouse: case stutterDark: case flutterGate: fam = stutter; break;
+        case ukGarage: case speedGarage: case bassline: case futureGarage: fam = garage; break;
+        case jerseyClub: case drumAndBass: case trap: fam = club; break;
+        case futurePop: case ambient: case tranceGate: fam = melodic; break;
+        default: fam = house; break;
+    }
+    // call (bar A) / response (bar B) templates: { step, length in 16ths, word 0 = A / 1 = B / 2 = C, semitones }
+    std::vector<std::pair<WordBar, WordBar>> t;
+    if (phrase)
+        t = { { { { 0, 8, 0, 0 }, { 8, 8, 0, 0 } },              { { 0, 8, 1, 0 }, { 8, 8, 0, 0 } } },
+              { { { 0, 6, 0, 0 }, { 6, 2, 0, 0 }, { 8, 8, 0, 0 } }, { { 0, 8, 1, 0 }, { 8, 6, 1, 0 }, { 14, 2, 0, 0 } } },
+              { { { 0, 12, 0, 0 }, { 12, 4, 1, 0 } },             { { 0, 8, 0, 0 }, { 8, 8, 2, 0 } } } };
+    else switch (fam)
+    {
+        case stutter:
+            t = { { { { 0, 2, 0, 0 }, { 2, 2, 0, 0 }, { 4, 4, 0, 0 }, { 8, 4, 1, 0 }, { 12, 2, 0, 0 }, { 14, 2, 0, 0 } },
+                    { { 0, 4, 1, 0 }, { 4, 4, 1, 0 }, { 8, 2, 0, 0 }, { 10, 2, 0, 0 }, { 12, 4, 0, 0 } } },
+                  { { { 0, 4, 0, 0 }, { 4, 1, 0, 0 }, { 5, 1, 0, 0 }, { 6, 2, 0, 0 }, { 8, 8, 1, 0 } },
+                    { { 0, 4, 1, 0 }, { 4, 2, 1, 0 }, { 6, 2, 1, 0 }, { 8, 4, 0, 0 }, { 12, 4, 0, 0 } } } };
+            break;
+        case garage:
+            t = { { { { 0, 3, 0, 0 }, { 3, 3, 0, 0 }, { 6, 4, 1, 0 }, { 10, 2, 0, 0 }, { 12, 2, 0, 0 }, { 14, 2, 1, 0 } },
+                    { { 0, 3, 1, 0 }, { 3, 3, 1, 0 }, { 6, 4, 0, 0 }, { 10, 6, 0, 0 } } },
+                  { { { 0, 2, 0, 0 }, { 3, 3, 0, 0 }, { 7, 3, 1, 0 }, { 10, 4, 0, 0 }, { 14, 2, 0, 0 } },
+                    { { 0, 3, 1, 0 }, { 3, 4, 2, 0 }, { 8, 2, 0, 0 }, { 10, 6, 0, 0 } } } };
+            break;
+        case club:
+            if (style == drumAndBass)
+                t = { { { { 4, 4, 0, 0 }, { 10, 2, 1, 0 }, { 12, 4, 0, 0 } }, { { 0, 2, 1, 0 }, { 4, 4, 1, 0 }, { 12, 2, 0, 0 }, { 14, 2, 0, 0 } } } };
+            else if (style == trap)
+                t = { { { { 0, 6, 0, 0 }, { 6, 2, 0, 0 }, { 8, 4, 1, 0 }, { 12, 4, 0, 0 } }, { { 0, 6, 1, 0 }, { 8, 4, 0, 0 }, { 12, 2, 0, 0 }, { 14, 2, 0, 0 } } } };
+            else
+                t = { { { { 0, 3, 0, 0 }, { 3, 3, 0, 0 }, { 6, 2, 0, 0 }, { 8, 4, 1, 0 }, { 12, 4, 0, 0 } },
+                        { { 0, 3, 1, 0 }, { 3, 3, 1, 0 }, { 6, 2, 1, 0 }, { 8, 8, 0, 0 } } } };
+            break;
+        case melodic:
+            if (style == ambient)
+                t = { { { { 0, 8, 0, 0 }, { 8, 8, 1, 0 } }, { { 0, 8, 2, 0 }, { 8, 8, 0, 0 } } } };
+            else
+                t = { { { { 0, 4, 0, 0 }, { 4, 4, 1, 0 }, { 8, 4, 0, 0 }, { 12, 4, 2, 0 } }, { { 0, 4, 0, 0 }, { 4, 4, 0, 0 }, { 8, 4, 0, 0 }, { 12, 4, 1, 0 } } } };
+            break;
+        default:   // house
+            t = { { { { 0, 4, 0, 0 }, { 6, 2, 0, 0 }, { 8, 4, 0, 0 }, { 12, 4, 1, 0 } },
+                    { { 0, 4, 1, 0 }, { 4, 2, 1, 0 }, { 8, 6, 0, 0 }, { 14, 2, 0, 0 } } },
+                  { { { 0, 3, 0, 0 }, { 3, 3, 0, 0 }, { 6, 2, 0, 0 }, { 8, 8, 1, 0 } },
+                    { { 0, 6, 1, 0 }, { 8, 4, 0, 0 }, { 12, 2, 0, 0 }, { 14, 2, 0, 0 } } } };
+            break;
+    }
+    auto pick = t[(size_t) g.rng.below ((int) t.size())];
+    WordBar call = pick.first, resp = pick.second;
+    if (g.rng.chance (0.35)) std::swap (call, resp);   // sometimes B leads
+    // Style pitch habits on the words.
+    auto pitch = [&] (WordBar& w, bool isResp)
+    {
+        int seen = 0;
+        for (auto& h : w)
+        {
+            if (style == speedGarage && h.word == 1) h.semis = -12;
+            if (style == futureGarage && h.word == 1) h.semis = -5;
+            if (style == trap && h.word == 1) h.semis = -12;
+            if (style == bassline && h.word == 0 && seen++ % 2 == 1) h.semis = 12;
+            if (style == stutterDark && h.word == 0 && seen++ % 2 == 1) h.semis = -12;
+            if (style == ukGarage && isResp && &h == &w.back() && g.rng.chance (0.6)) h.semis = 12;
+        }
+    };
+    pitch (call, false); pitch (resp, true);
+    const Bar a = wordBar (call, words, phrase), b = wordBar (resp, words, phrase);
+    // The accent: a roll of the hook word at the end of the last bar (if the style wants one).
+    double rollChance = 0.3; int rollStep = 6; std::vector<int> rollSemis { 0 };
+    switch (style)
+    {
+        case stutterHouse: rollChance = 0.8; break;
+        case stutterDark:  rollChance = 0.7; rollSemis = { 0, -12, 0, -12, 0, -12, 0, -12 }; break;
+        case flutterGate:  rollChance = 0.5; break;
+        case ukGarage: case speedGarage: rollChance = 0.35; rollStep = 12; break;
+        case bassline:     rollChance = 0.5; rollStep = 12; rollSemis = { 0, 5, 7, 12 }; break;
+        case jerseyClub:   rollChance = 0.7; rollStep = 8; break;
+        case drumAndBass:  rollChance = 0.7; rollSemis = { 0, 1, 2, 3, 4, 5, 6, 7 }; break;
+        case trap:         rollChance = 0.7; break;
+        case techHouse:    rollChance = 0.4; rollStep = 12; break;
+        case ambient:      rollChance = 0.0; break;
+        default: break;
+    }
+    if (phrase) rollChance *= 0.5;
+    Bar end = b;
+    if (bars >= 2 && g.rng.chance (rollChance))
+        end = withTickFill (b, rollRun (14 * ticksPerStep, 16 * ticksPerStep, rollStep, A, rollSemis, 70, 100), 14 * ticksPerStep, 16 * ticksPerStep);
+    return arrange (a, b, end, bars);
+}
 } // namespace
 
-Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed)
+Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size)
 {
     Pattern p;
     p.style = juce::jlimit (0, numStyles - 1, style);
@@ -1187,7 +1311,13 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
 
     Gen g (slices, sr, ((uint64_t) seed << 8) ^ (uint64_t) (p.style * 7919 + p.bars));
     std::vector<Bar> barList;
-    switch (p.style)
+    p.words = size == sizeWord || size == sizePhrase;
+    if (p.words)
+    {
+        Gen gw (slices, sr, ((uint64_t) seed << 8) ^ (uint64_t) (p.style * 7919 + p.bars) ^ (size == sizePhrase ? 0x5A5A5A5ull : 0xA5A5A5Aull));
+        barList = gen_words (gw, p.bars, p.style, size == sizePhrase);
+    }
+    else switch (p.style)
     {
         case stutterHouse: barList = gen_stutterHouse (g, p.bars); break;
         case ukGarage:     barList = gen_ukGarage (g, p.bars); break;
@@ -1415,14 +1545,48 @@ bool moveChopToStep (Pattern& p, int eventIndex, int step)
     return true;
 }
 
-std::vector<Slice> liveSlices()
+// ── CHOP SIZE: words + phrases ─────────────────────────────────────────────────
+std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syl, int size)
 {
-    std::vector<Slice> v;
-    for (int i = 0; i < 8; ++i)
+    if (size == sizeSyllable || syl.size() < 2 || sr <= 0) return syl;
+    const bool phrase = size == sizePhrase;
+    const double beat = 60.0 / juce::jlimit (40.0, 250.0, loopBpm > 0 ? loopBpm : 120.0);
+    const double minLen = phrase ? juce::jmax (0.6, 1.5 * beat) : juce::jmax (0.22, 0.5 * beat);
+    const double maxLen = phrase ? juce::jmax (1.6, 4.0 * beat) : juce::jmax (0.7, 1.5 * beat);
+    const double gapBreak = phrase ? 0.16 : 0.035;
+    const auto mono = monoOf (audio);
+    const int hop = juce::jmax (16, (int) (0.005 * sr));
+    const auto env = rmsEnvelope (mono.data(), (int) mono.size(), hop);
+    auto dipAt = [&] (int sample)   // quietest 5 ms within 15 ms of a boundary
     {
-        Slice x; x.start = i * 12000; x.end = x.start + 12000; x.rms = 0.1f; x.peak = 0.3f;
-        v.push_back (x);
+        float m = 1e9f;
+        for (int k = (sample - (int) (0.015 * sr)) / hop; k <= (sample + (int) (0.015 * sr)) / hop; ++k)
+            if (k >= 0 && k < (int) env.size()) m = juce::jmin (m, env[(size_t) k]);
+        return m;
+    };
+    std::vector<Slice> out;
+    Slice cur = syl[0];
+    for (size_t i = 1; i < syl.size(); ++i)
+    {
+        const auto& nx = syl[i];
+        const double gap = (nx.start - cur.end) / sr;
+        const float dip = dipAt (nx.start) / juce::jmax (1.0e-9f, juce::jmin (syl[i - 1].rms, nx.rms));
+        const bool brk = gap >= gapBreak || (phrase ? (dip < 0.08f && gap > 0.05) : dip < 0.3f);
+        const double curLen = (cur.end - cur.start) / sr, merged = (nx.end - cur.start) / sr;
+        if ((curLen < minLen && merged <= maxLen * 1.25) || (! brk && merged <= maxLen)) cur.end = nx.end;
+        else { measureSlice (audio, cur); out.push_back (cur); cur = nx; }
     }
-    return v;
+    if (! out.empty() && (cur.end - cur.start) / sr < minLen * 0.5 && (cur.end - out.back().start) / sr <= maxLen * 1.3)
+    {
+        out.back().end = cur.end;
+        measureSlice (audio, out.back());
+    }
+    else { measureSlice (audio, cur); out.push_back (cur); }
+    return out;
+}
+
+std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size)
+{
+    return groupSlices (audio, sr, loopBpm, sliceAudio (audio, sr, loopBpm), size);
 }
 } // namespace ac

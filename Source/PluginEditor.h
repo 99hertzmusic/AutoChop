@@ -14,6 +14,7 @@ public:
     void resized() override;
     void showValue (int value);
     std::function<void (int value)> onPick;   // after a click has set the value
+    std::function<void()> onBeforePick;       // just before (UNDO saves the state here)
     int gap = 10;
     int numKeys() const { return buttons.size(); }
 private:
@@ -87,7 +88,7 @@ private:
     // Geometry from the last paint (mouse handling uses it).
     juce::Rectangle<float> waveR, laneR, minusR, plusR, undoR;
     int viewFrom = 0, viewLen = 1, laneSteps = 32;
-    std::vector<float> markerX, levels;
+    std::vector<float> markerX;
     Hit hover, press;
     bool dragStarted = false;
 };
@@ -178,6 +179,7 @@ public:
     void openPro (const juce::String& reason) { proPanel.show (reason); }
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;   // Cmd-Z / Shift-Cmd-Z while AutoChop's window has focus
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
     void fileDragEnter (const juce::StringArray&, int, int) override { display.dragHover = true; display.repaint(); }
@@ -213,9 +215,9 @@ private:
     void closeChop();
     void showMoveMenu();
 
-    SegmentControl modeKeys, barKeys, syncKeys;
+    SegmentControl barKeys, syncKeys, sizeKeys;
     juce::TextButton loadButton { "LOAD" }, chopButton { "CHOP" }, saveButton { "SAVE WAV" },
-                     grabButton { "RECORD" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
+                     bpmDown { "-" }, bpmUp { "+" }, grabButton { "RECORD" }, undoButton { "UNDO" }, redoButton { "REDO" }, prevStyle { "<" }, nextStyle { ">" }, moveShapeButton;
     ChopDisplay display;
     StyleScreen styleScreen;
     StyleBrowser browser;

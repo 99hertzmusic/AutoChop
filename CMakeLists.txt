@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoChop VERSION 1.2.0)
+project(AutoChop VERSION 1.3.0)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOCHOP_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" ON)
@@ -19,22 +19,23 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
-# Audio EFFECT (since 1.2): goes on a vocal track. Audio in, audio out, no MIDI in or out.
-# AU type aufx, subtype ACfx (1.0/1.1 were the instrument aumu ACop: a different code so they never clash).
+# Instrument (aumu ACop Hz99, same as 1.0 / 1.1 so old sessions find it). Audio out only: it never makes MIDI
+# (held MIDI notes only transpose). An optional side-chain input lets RECORD grab bars from another track.
+# (1.2 was briefly an audio effect, aufx ACfx: dropped in 1.3 at Sam's request.)
 juce_add_plugin(AutoChop
     COMPANY_NAME "99Hertz"
     BUNDLE_ID "com.99hertz.autochop"
-    IS_SYNTH FALSE
-    NEEDS_MIDI_INPUT FALSE
+    IS_SYNTH TRUE
+    NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     COPY_PLUGIN_AFTER_BUILD ${AUTOCHOP_COPY_PLUGIN_AFTER_BUILD}
     PLUGIN_MANUFACTURER_CODE Hz99
-    PLUGIN_CODE ACfx
+    PLUGIN_CODE ACop
     FORMATS VST3 AU Standalone
-    AU_MAIN_TYPE kAudioUnitType_Effect
-    VST3_CATEGORIES Fx
+    AU_MAIN_TYPE kAudioUnitType_MusicDevice
+    VST3_CATEGORIES Instrument Sampler
     PRODUCT_NAME "AutoChop"
 )
 
@@ -72,7 +73,7 @@ if(AUTOCHOP_BUILD_TEST)
     juce_add_console_app(AutoChopTest PRODUCT_NAME "AutoChopTest")
     target_sources(AutoChopTest PRIVATE Test/Main.cpp ${AUTOCHOP_SOURCES})
     target_compile_definitions(AutoChopTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOCHOP_TEST=1 JucePlugin_VersionString="1.2.0" JUCE_MODAL_LOOPS_PERMITTED=1)
+        AUTOCHOP_TEST=1 JucePlugin_VersionString="1.3.0" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoChopTest PRIVATE cxx_std_17)
     target_link_libraries(AutoChopTest PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 endif()

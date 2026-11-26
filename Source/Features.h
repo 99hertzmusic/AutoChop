@@ -56,6 +56,19 @@ inline float styleSwing (int s)       { return styleInfo (s).swing; }
 inline float styleSpace (int s)       { return styleInfo (s).space; }
 inline float styleMove (int s)        { return styleInfo (s).move; }
 
+// CHOP SIZE (1.3): what a slice is. SYLLABLE = the 1.0 slicer (short, can sound like a lead);
+// WORD = syllables grouped into words at pauses / dips; PHRASE = words grouped into short lines.
+// WORD and PHRASE also switch the style to word patterns: longer steps, repeated words, call + response.
+enum ChopSize { sizeSyllable = 0, sizeWord, sizePhrase, numSizes };
+inline const char* sizeName (int z) { static const char* n[] = { "SYL", "WORD", "PHRASE" }; return n[z >= 0 && z < numSizes ? z : 1]; }
+// What picking a style sets CHOP SIZE to: WORD for most; the melodic "lead" styles keep SYLLABLE, Ambient PHRASE.
+inline int styleSize (int s)
+{
+    if (s == futurePop || s == flutterGate || s == tranceGate) return sizeSyllable;
+    if (s == ambient) return sizePhrase;
+    return sizeWord;
+}
+
 // Style browser columns, in display order.
 inline constexpr int numCategories = 4;
 inline const char* categoryName (int c) { static const char* n[] = { "HOUSE", "GARAGE", "CLUB", "MELODIC" }; return n[c >= 0 && c < numCategories ? c : 0]; }

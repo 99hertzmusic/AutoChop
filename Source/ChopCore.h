@@ -90,22 +90,23 @@ struct Pattern
     uint32_t seed = 0;
     int numSlices = 0;            // slice count it was made for
     bool edited = false;          // changed by hand (a bars change then repeats / trims it instead of re-rolling)
+    bool words = false;           // made for WORD / PHRASE slices (repeats may be up to a beat apart)
     std::vector<Event> events;    // sorted by tick, one event per tick
     int lengthTicks() const { return bars * ticksPerBar; }
     bool operator== (const Pattern& o) const
     {
-        return style == o.style && bars == o.bars && seed == o.seed && numSlices == o.numSlices && edited == o.edited && events == o.events;
+        return style == o.style && bars == o.bars && seed == o.seed && numSlices == o.numSlices && edited == o.edited && words == o.words && events == o.events;
     }
     juce::String toString() const;
     static Pattern fromString (const juce::String&);
 };
 
-Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed);
+// size = CHOP SIZE: SYLLABLE uses the 1.0 / 1.1 style patterns (unchanged); WORD / PHRASE use word patterns.
+Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size = sizeSyllable);
 
-// LIVE mode has no slices: patterns are made over 8 equal stand-in slices (only rhythm, repeats, pitch, pan,
-// length and reverse matter there; the same slice twice in a row = a repeat of what was just heard).
-inline constexpr double liveRate = 48000.0;
-std::vector<Slice> liveSlices();
+// Slices at a CHOP SIZE: syllables (sliceAudio), or syllables grouped into words / phrases at pauses and dips.
+std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size);
+std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syllables, int size);
 
 // Marks runs: the same slice (same direction) played again within one 16th of the last hit is a repeat.
 void annotateRepeats (Pattern& p);
