@@ -781,6 +781,7 @@ static void demos (const juce::File& dir)
     for (int v = 0; v < 3; ++v)
     {
         // The dry vocal, for comparison.
+        dir.getChildFile ("00 dry vocals").createDirectory();
         juce::File (vocalPath (v)).copyFileTo (dir.getChildFile ("00 dry vocals").getChildFile (juce::String (vocalNames[v]) + " - dry.wav"));
         for (int style = 0; style < ac::numStyles; ++style)
         {
