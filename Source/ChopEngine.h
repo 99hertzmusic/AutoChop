@@ -25,6 +25,7 @@ struct Snapshot : juce::ReferenceCountedObject
     std::vector<Slice> slices;
     int sliceSize = sizeSyllable;       // CHOP SIZE the slices were made at
     Pattern pattern;
+    int picker = pickerSpread;          // 1.5 slice picker the pattern was made with (1 = a 1.4-or-older session: RANDOM as before)
     std::vector<Pattern> fills;         // 1.4 FILLS: one-bar variations (see makeFills), made when the pattern changes
     // 1.4 FORMANT: the loop with its formants moved, one per total pitch used (key = semitones x 4), on the
     // buffer it was made from (base = the stretch tempo, or 0 for the original). Made in the background.

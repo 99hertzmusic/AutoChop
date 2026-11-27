@@ -235,9 +235,11 @@ public:
         if (b.getProperties().contains ("pill"))
         {
             const bool warnCol = (bool) b.getProperties()["warn"];
-            g.setFont (Fonts::led (11.0f, 0.06f));
+            float pf = 11.0f;   // 1.5: shrink to fit, never spill out of the pill
+            while (pf > 7.5f && textWidth (Fonts::led (pf, 0.06f), b.getButtonText()) > b.getWidth() - 10.0f) pf -= 0.5f;
+            g.setFont (Fonts::led (pf, 0.06f));
             g.setColour (warnCol ? Pal::warn : Pal::accent);
-            g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred);
+            g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (4, 0), juce::Justification::centred, 1, 0.9f);
             return;
         }
         const bool locked = (bool) b.getProperties().getWithDefault ("locked", false);
@@ -246,9 +248,13 @@ public:
         auto r = b.getLocalBounds().toFloat().reduced (1.0f).withTrimmedBottom (3.0f);
         if (on || down) r.translate (0.0f, 2.0f);
         const bool small = r.getHeight() < 34.0f;
+        // 1.5: keys under 30 px tall (SLICES / RHYTHM, BPM +/-) show their lamp as a dot at the left, so the label has room.
+        const bool tiny = r.getHeight() < 27.0f;
 
         const float lw = small ? 20.0f : 30.0f, lh = small ? 3.0f : 4.0f;
-        auto lamp = juce::Rectangle<float> (r.getCentreX() - lw / 2, r.getY() + (small ? 6.0f : 9.0f), lw, lh);
+        auto lamp = tiny ? juce::Rectangle<float> (r.getX() + 7.0f, r.getCentreY() - 2.5f, 5.0f, 5.0f)
+                         : juce::Rectangle<float> (r.getCentreX() - lw / 2, r.getY() + (small ? 6.0f : 9.0f), lw, lh);
+        const bool showLamp = ! tiny || lit || (bool) b.getProperties().getWithDefault ("lamp", false);
         if (lit)
         {
             g.setColour (Pal::accent.withAlpha (0.25f));
@@ -256,15 +262,17 @@ public:
             g.setColour (Pal::accent);
         }
         else g.setColour (Pal::lampOff);
-        g.fillRoundedRectangle (lamp, lh / 2);
+        if (showLamp) g.fillRoundedRectangle (lamp, juce::jmin (lh, lamp.getHeight()) / 2);
 
         if (locked)
             padlock (g, { r.getRight() - 17.0f, r.getY() + 6.0f, 9.0f, 11.0f }, Pal::silkLo);
-        float fs = small ? 12.0f : 14.5f;   // shrink long labels (STUTTER HOUSE) to fit the key
-        while (fs > 10.0f && textWidth (Fonts::silkSemi (fs, 0.14f), b.getButtonText()) > r.getWidth() - 10.0f) fs -= 0.5f;
+        auto textR = tiny ? r.withTrimmedLeft (showLamp ? 14.0f : 4.0f).withTrimmedRight (4.0f) : r.withTrimmedTop (lamp.getBottom() - r.getY());
+        float fs = small ? 12.0f : 14.5f;   // shrink long labels (STUTTER HOUSE) to fit the key, in width and height
+        fs = juce::jmin (fs, textR.getHeight() * 0.95f);
+        while (fs > 8.0f && textWidth (Fonts::silkSemi (fs, fs < 13.0f ? 0.08f : 0.14f), b.getButtonText()) > textR.getWidth() - 8.0f) fs -= 0.5f;
         g.setFont (Fonts::silkSemi (fs, fs < 13.0f ? 0.08f : 0.14f));
         g.setColour (on ? juce::Colour (0xfff2f2ef) : Pal::silkMid.withAlpha (b.isEnabled() ? 1.0f : 0.5f));
-        g.drawText (b.getButtonText(), r.withTrimmedTop (lamp.getBottom() - r.getY()), juce::Justification::centred);
+        g.drawFittedText (b.getButtonText(), textR.toNearestInt(), juce::Justification::centred, 1, 0.85f);
     }
 
 private:
@@ -859,8 +867,20 @@ void ChopDisplay::paint (juce::Graphics& g)
         const int sync = (int) proc.apvts.getRawParameterValue ("sync")->load();
         right = "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM   " + ac::syncName (sync);
     }
-    g.setFont (Fonts::led (12.0f, 0.12f));
-    glowText (g, right, head, juce::Justification::centredRight, Pal::accent.withAlpha (hover.zone != none ? 0.95f : 0.7f));
+    // 1.5: the right-hand text gets the room left after the left part, shrinking (then dropping words) so the two never overlap.
+    {
+        const auto room = head.withLeft (leftEnd + 16.0f);
+        float rf = 12.0f;
+        while (rf > 9.0f && textWidth (Fonts::led (rf, 0.1f), right) > room.getWidth()) rf -= 0.5f;
+        juce::String shown = right;
+        while (shown.containsChar (' ') && textWidth (Fonts::led (rf, 0.1f), shown) > room.getWidth())
+            shown = shown.upToLastOccurrenceOf ("   ", false, false).trimEnd();
+        if (textWidth (Fonts::led (rf, 0.1f), shown) <= room.getWidth())
+        {
+            g.setFont (Fonts::led (rf, 0.1f));
+            glowText (g, shown, room, juce::Justification::centredRight, Pal::accent.withAlpha (hover.zone != none ? 0.95f : 0.7f));
+        }
+    }
     juce::ignoreUnused (rw);
     undoR = { leftEnd + 18.0f, head.getY(), undoW, 16.0f };
     undoR = {};
@@ -934,7 +954,7 @@ void ChopDisplay::paint (juce::Graphics& g)
         juce::Path grip;
         grip.addTriangle (x - 3.5f, waveArea.getY() - 1.0f, x + 4.5f, waveArea.getY() - 1.0f, x + 0.5f, waveArea.getY() + 4.0f);
         g.fillPath (grip);
-        if (x - lastLabel >= 16.0f)
+        if (x - lastLabel >= (proc.keysMode() != ac::keysOff ? 30.0f : 16.0f))
         {
             g.setColour (Pal::accent.withAlpha (used[i] ? 0.95f : 0.45f));
             g.drawText (juce::String ((int) i + 1), juce::Rectangle<float> (x + 4.0f, waveArea.getY() - 2.0f, 20.0f, 11.0f), juce::Justification::centredLeft);
@@ -1058,10 +1078,15 @@ void StyleScreen::paint (juce::Graphics& g)
     const int st = juce::jlimit (0, ac::numStyles - 1, (int) proc.apvts.getRawParameterValue ("style")->load());
     auto in = r.reduced (14.0f, 6.0f);
     auto arrow = in.removeFromRight (18.0f);
-    g.setFont (Fonts::led (19.0f, 0.06f));
+    float nf = 19.0f;
+    while (nf > 12.0f && textWidth (Fonts::led (nf, 0.06f), ac::styleName (st)) > in.getWidth()) nf -= 0.5f;
+    g.setFont (Fonts::led (nf, 0.06f));
     glowText (g, ac::styleName (st), in.removeFromTop (in.getHeight() * 0.58f), juce::Justification::bottomLeft, Pal::accent);
-    g.setFont (Fonts::led (10.5f, 0.1f));
-    glowText (g, juce::String (ac::categoryName (ac::categoryOf (st))) + "  /  " + ac::styleNote (st), in, juce::Justification::centredLeft, Pal::accent.withAlpha (0.6f));
+    const auto note = juce::String (ac::categoryName (ac::categoryOf (st))) + "  /  " + ac::styleNote (st);
+    float sf = 10.5f;
+    while (sf > 8.0f && textWidth (Fonts::led (sf, 0.1f), note) > in.getWidth()) sf -= 0.5f;
+    g.setFont (Fonts::led (sf, 0.1f));
+    glowText (g, note, in, juce::Justification::centredLeft, Pal::accent.withAlpha (0.6f));
     juce::Path tri;
     const float cx = arrow.getRight() - 5.0f, cy = arrow.getCentreY();
     tri.addTriangle (cx - 5.0f, cy - 3.0f, cx + 5.0f, cy - 3.0f, cx, cy + 3.0f);
@@ -1408,7 +1433,9 @@ void ChopPanel::paint (juce::Graphics& g)
 // ── Editor ────────────────────────────────────────────────────────────────────
 static juce::RangedAudioParameter& P (AutoChopAudioProcessor& p, const char* id) { return *p.apvts.getParameter (id); }
 
-static constexpr int W = 1000, H = 620, padX = 44;
+// 1.5: a bigger panel (was 1000 x 620) so nothing is squeezed; the whole window scales (drag the corner, 80-160 %).
+static constexpr int W = 1120, H = 700, padX = 44;
+static constexpr float minScale = 0.8f, maxScale = 1.6f;
 
 AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
@@ -1461,7 +1488,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     sizeFollow.setTooltip ("CHOP SIZE stays as you set it when you change style. Click to let each style set it again.");
     sizeFollow.onClick = [this] { proc.pushUndoNow(); proc.followStyleSize(); };
     addChildComponent (sizeFollow);
-    for (auto* b : { &slicesButton, &rhythmButton }) { b->getProperties().set ("pill", true); addAndMakeVisible (b); }
+    for (auto* b : { &slicesButton, &rhythmButton }) addAndMakeVisible (b);   // 1.5: real keys next to CHOP (were tiny pills)
     slicesButton.setTooltip ("New slices, same rhythm: keeps every step, length, repeat and pitch");
     rhythmButton.setTooltip ("New rhythm, same slices");
     slicesButton.onClick = [this]
@@ -1554,12 +1581,17 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
         sc->onBeforePick = [this] { proc.pushUndoNow(); };
         addChildComponent (sc);
     }
+    sliceWavsButton.setButtonText ("SAVE SLICES");
     sliceWavsButton.setTooltip ("Saves every slice as its own WAV in Music/99Hertz/AutoChop/Slices and shows the folder");
     sliceWavsButton.onClick = [this] { exportSliceWavs(); };
     addAndMakeVisible (sliceWavsButton);
 
     addChildComponent (proPanel);   // last, so it sits on top
-    setSize (W, H);
+    setResizable (true, true);
+    setResizeLimits ((int) (W * minScale), (int) (H * minScale), (int) (W * maxScale), (int) (H * maxScale));
+    if (auto* c = getConstrainer()) c->setFixedAspectRatio ((double) W / (double) H);
+    const float sc = juce::jlimit (minScale, maxScale, proc.uiScale.load());
+    setSize (juce::roundToInt (W * sc), juce::roundToInt (H * sc));
     updateLicence();
     if (! proc.unlocked.load()) { proPanel.show ({}); shownLockedPanel = true; }
     timerCallback();
@@ -1594,61 +1626,83 @@ AutoChopAudioProcessorEditor::Knob* AutoChopAudioProcessorEditor::knob (const ju
 
 void AutoChopAudioProcessorEditor::resized()
 {
-    ledArea = { 300, 30, 340, 66 };
-    bpmDown.setBounds (652, 36, 40, 54);
-    bpmUp.setBounds (696, 36, 40, 54);
-    grabButton.setBounds (748, 36, 100, 54);
-    loadButton.setBounds (856, 36, W - padX - 856, 54);
+    // Everything is laid out on a W x H design panel, then scaled to the window (resizable, fixed aspect).
+    scale = juce::jlimit (minScale, maxScale, (float) getWidth() / (float) W);
+    proc.uiScale.store (scale);
 
-    display.setBounds (padX, 122, W - 2 * padX, 214);
-    browser.setBounds (padX, 122, W - 2 * padX, 312);
+    // ── Header: logo | loop screen | BPM -/+ | RECORD LOAD | UNDO REDO ──
+    ledArea = { 300, 30, 360, 66 };
+    bpmUp.setBounds (668, 34, 36, 28);
+    bpmDown.setBounds (668, 64, 36, 28);
+    grabButton.setBounds (716, 36, 104, 54);
+    loadButton.setBounds (828, 36, 104, 54);
+    undoButton.setBounds (948, 36, 62, 54);
+    redoButton.setBounds (W - padX - 62, 36, 62, 54);
 
-    secStyle = { padX, 352, W - 2 * padX, 80 };
-    prevStyle.setBounds (padX + 80, 360, 40, 50);
-    styleScreen.setBounds (padX + 124, 362, 272, 46);
-    nextStyle.setBounds (padX + 400, 360, 40, 50);
-    sizeKeys.setBounds (padX + 450, 360, 120, 50);
-    barKeys.setBounds (padX + 580, 360, 108, 50);
-    chopButton.setBounds (padX + 698, 360, 96, 50);
-    undoButton.setBounds (padX + 802, 360, 53, 50);
-    sizeFollow.setBounds (sizeKeys.getX() - 6, 412, sizeKeys.getWidth() + 12, 17);
-    slicesButton.setBounds (chopButton.getX() - 6, 412, 52, 17);
-    rhythmButton.setBounds (chopButton.getRight() - 46, 412, 52, 17);
-    redoButton.setBounds (W - padX - 53, 360, 53, 50);
+    // ── The screen ──
+    display.setBounds (padX, 122, W - 2 * padX, 240);
+    browser.setBounds (padX - 6, 122, W - 2 * padX + 12, 344);   // (covers the STYLE row and its captions)
 
-    secSound = { padX, 452, 672, 160 };
+    // ── PATTERN row: STYLE < screen >  |  CHOP SIZE  |  BARS  |  CHOP + SLICES / RHYTHM ──
+    const int ry = 388, rh = 52;
+    secStyle = { padX, ry, W - 2 * padX, rh };
+    prevStyle.setBounds (padX + 80, ry, 40, rh);
+    styleScreen.setBounds (padX + 124, ry + 2, 300, rh - 4);
+    nextStyle.setBounds (padX + 428, ry, 40, rh);
+    sizeKeys.gap = 6;
+    sizeKeys.setBounds (532, ry, 192, rh);
+    barKeys.gap = 4;
+    barKeys.setBounds (742, ry, 140, rh);
+    chopButton.setBounds (902, ry, 92, rh);
+    slicesButton.setBounds (1000, ry, W - padX - 1000, 25);
+    rhythmButton.setBounds (1000, ry + rh - 25, W - padX - 1000, 25);
+    sizeFollow.setBounds (sizeKeys.getX(), ry + rh + 6, sizeKeys.getWidth(), 17);
+
+    // ── Bottom left: tabs SOUND | PITCH | VARY | KEYS ──
+    secSound = { padX, 484, 760, 192 };
     chopPanel.setBounds (secSound);
-    const int D = 64, cy = 520, cell = 84;
+    const int x0 = secSound.getX();
+    for (int t = 0; t < tabButtons.size(); ++t) tabButtons[t]->setBounds (x0 + t * 92, secSound.getY(), 84, 20);
+    moveShapeButton.setBounds (secSound.getRight() - 136, secSound.getY(), 136, 20);
+    const int D = 64, cy = 566, cell = secSound.getWidth() / 8;
     int i = 0;
-    for (auto* k : knobs) if (k->tab == tabSound) k->slider.setBounds (secSound.getX() + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
-    // tabs in the section's title row
-    for (int t = 0; t < tabButtons.size(); ++t) tabButtons[t]->setBounds (secSound.getX() + t * 78, 453, 72, 18);
-    // PITCH tab: PITCH + FORMANT dials, CHIPMUNK
-    { int j = 0; for (auto* k : knobs) if (k->tab == tabPitch) k->slider.setBounds (secSound.getX() + 96 * j++ + 16, cy - D / 2, D, D); }
-    chipmunkKey.setBounds (secSound.getX() + 220, 492, 130, 44);
-    // VARY tab: FILLS on / type / every / length, then RANDOM
-    fillsKey.setBounds (secSound.getX(), 486, 80, 40);
-    fillTypeKeys->setBounds (secSound.getX() + 90, 486, 300, 40);
-    fillEveryKeys->setBounds (secSound.getX() + 400, 486, 80, 40);
-    fillLenKeys->setBounds (secSound.getX() + 490, 486, 110, 40);
-    { for (auto* k : knobs) if (k->tab == tabVary) k->slider.setBounds (secSound.getX() + 610, 482, 56, 56); }
-    // KEYS tab
-    keysModeKeys->setBounds (secSound.getX(), 486, 300, 40);
-    keyPlayKeys->setBounds (secSound.getX() + 310, 486, 190, 40);
-    chokeKey.setBounds (secSound.getX() + 510, 486, 90, 40);
+    for (auto* k : knobs) if (k->tab == tabSound) k->slider.setBounds (x0 + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
+    // PITCH: PITCH + FORMANT dials, CHIPMUNK, and TEMPO SYNC (moved here from the main view: set it once)
+    { int j = 0; for (auto* k : knobs) if (k->tab == tabPitch) k->slider.setBounds (x0 + 110 * j++ + (110 - D) / 2, cy - D / 2, D, D); }
+    chipmunkKey.setBounds (x0 + 236, 540, 130, 48);
+    syncKeys.gap = 6;
+    syncKeys.setBounds (x0 + 410, 540, 330, 48);
+    // VARY: FILLS on + type on the first row, how often + how long on the second, RANDOM on the right
+    fillsKey.setBounds (x0, 522, 84, 42);
+    fillTypeKeys->setBounds (x0 + 100, 522, 380, 42);
+    fillEveryKeys->setBounds (x0 + 100, 590, 100, 42);
+    fillLenKeys->setBounds (x0 + 216, 590, 140, 42);
+    { for (auto* k : knobs) if (k->tab == tabVary) k->slider.setBounds (x0 + 560 + (100 - D) / 2, 530, D, D); }
+    // KEYS: play mode, key mode, CHOKE; SAVE SLICES (each slice as a WAV) on the second row
+    keysModeKeys->setBounds (x0, 522, 340, 42);
+    keyPlayKeys->setBounds (x0 + 356, 522, 200, 42);
+    chokeKey.setBounds (x0 + 572, 522, 100, 42);
+    sliceWavsButton.setBounds (x0, 590, 160, 42);
     showTab (tab);
-    moveShapeButton.setBounds (secSound.getRight() - 4 - 112, 453, 112, 18);
 
-    secSync = { 730, 452, W - padX - 730, 64 };
-    syncKeys.setBounds (730, 474, W - padX - 730, 42);
-    secExport = { 730, 528, W - padX - 730, 80 };
-    dragTile.setBounds (730, 550, 142, 54);
-    saveButton.setBounds (880, 550, W - padX - 880, 28);
-    sliceWavsButton.setBounds (880, 580, W - padX - 880, 28);
+    // ── Bottom right: EXPORT ──
+    secSync = {};
+    secExport = { 828, 484, W - padX - 828, 192 };
+    dragTile.setBounds (828, 516, W - padX - 828, 70);
+    saveButton.setBounds (828, 598, W - padX - 828, 46);
 
-    proPanel.setBounds (getLocalBounds());
+    proPanel.setBounds (0, 0, W, H);
+    // Scale every child (their bounds stay in design units).
+    const auto t = juce::AffineTransform::scale (scale);
+    for (auto* c : getChildren())
+        if (dynamic_cast<juce::ResizableCornerComponent*> (c) == nullptr) c->setTransform (t);   // (the host-size corner grip stays as it is)
     renderBackground();
     updateLicence();
+}
+
+void AutoChopAudioProcessorEditor::repaintDesign (juce::Rectangle<int> r)
+{
+    repaint (r.toFloat().transformedBy (juce::AffineTransform::scale (scale)).getSmallestIntegerContainer().expanded (1));
 }
 
 void AutoChopAudioProcessorEditor::renderBackground()
@@ -1686,24 +1740,25 @@ void AutoChopAudioProcessorEditor::renderBackground()
 
     g.setColour (juce::Colours::white.withAlpha (0.16f));
     g.fillRect ((float) padX, 110.0f, (float) (W - 2 * padX), 1.0f);
-    g.fillRect ((float) padX, 346.0f, (float) (W - 2 * padX), 1.0f);
-    g.fillRect ((float) padX, 442.0f, (float) (W - 2 * padX), 1.0f);
+    g.fillRect ((float) padX, 374.0f, (float) (W - 2 * padX), 1.0f);
+    g.fillRect ((float) padX, 472.0f, (float) (W - 2 * padX), 1.0f);
     g.setColour (juce::Colours::white.withAlpha (0.10f));
-    g.fillRect (716.0f, 452.0f, 1.0f, 150.0f);
+    g.fillRect (816.0f, 484.0f, 1.0f, 188.0f);
+    g.fillRect (516.0f, 392.0f, 1.0f, 64.0f);   // STYLE | CHOP SIZE | BARS | NEW groups
+    g.fillRect (733.0f, 392.0f, 1.0f, 64.0f);
+    g.fillRect (892.0f, 392.0f, 1.0f, 64.0f);
 
     // Notes under the style screen, BARS under the bar keys.
     g.setFont (Fonts::silkMed (11.0f, 0.1f));
     g.setColour (Pal::silkLo);
     {
         const auto kb = styleScreen.getBounds();
-        g.drawText ("CLICK THE SCREEN FOR ALL " + juce::String (ac::numStyles) + " STYLES", kb.getX(), kb.getBottom() + 6, kb.getWidth(), 14, juce::Justification::centred);
+        g.drawText ("CLICK THE SCREEN FOR ALL " + juce::String (ac::numStyles) + " STYLES", kb.getX(), kb.getBottom() + 8, kb.getWidth(), 14, juce::Justification::centred);
         // (CHOP SIZE caption: drawn in paint, it swaps with the HELD pill)
         const auto bb = barKeys.getBounds();
-        g.drawText ("BARS", bb.getX(), bb.getBottom() + 4, bb.getWidth(), 14, juce::Justification::centred);
-        const auto cb = chopButton.getBounds();
-        juce::ignoreUnused (cb);   // (SLICES / RHYTHM pills sit under CHOP)
-        const auto ub = undoButton.getBounds().getUnion (redoButton.getBounds());
-        g.drawText ("UNDO / REDO", ub.getX(), ub.getBottom() + 4, ub.getWidth(), 14, juce::Justification::centred);
+        g.drawText ("BARS", bb.getX(), bb.getBottom() + 6, bb.getWidth(), 14, juce::Justification::centred);
+        const auto cb = chopButton.getBounds().getUnion (slicesButton.getBounds());
+        g.drawText ("NEW PATTERN / SLICES / RHYTHM", cb.getX() - 6, cb.getBottom() + 6, cb.getWidth() + 12, 14, juce::Justification::centred);
     }
 }
 
@@ -1755,9 +1810,11 @@ void AutoChopAudioProcessorEditor::showTab (int t)
     for (auto* k : knobs) k->slider.setVisible (! panelOpen && k->tab == tab);
     moveShapeButton.setVisible (! panelOpen && tab == tabSound);
     chipmunkKey.setVisible (! panelOpen && tab == tabPitch);
+    syncKeys.setVisible (! panelOpen && tab == tabPitch);
+    sliceWavsButton.setVisible (! panelOpen && tab == tabKeys);
     for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
     for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
-    repaint (secSound.expanded (4));
+    repaintDesign (secSound.expanded (4));
 }
 
 void AutoChopAudioProcessorEditor::exportSliceWavs()
@@ -1778,7 +1835,7 @@ void AutoChopAudioProcessorEditor::openChop()
     showTab (tab);
     chopPanel.setVisible (true);
     chopPanel.refresh();
-    repaint (secSound);
+    repaintDesign (secSound);
 }
 
 void AutoChopAudioProcessorEditor::closeChop()
@@ -1866,9 +1923,10 @@ void AutoChopAudioProcessorEditor::filesDropped (const juce::StringArray& files,
 
 void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
+    const auto pos = (e.position / scale).toInt();   // design units
     // Clicking empty panel space: close the chop controls / style browser.
-    if (! e.mods.isPopupMenu() && ! ledArea.contains (e.getPosition())) { closeChop(); showBrowser (false); }
-    if (! e.mods.isPopupMenu() || ! ledArea.contains (e.getPosition())) return;
+    if (! e.mods.isPopupMenu() && ! ledArea.contains (pos)) { closeChop(); showBrowser (false); }
+    if (! e.mods.isPopupMenu() || ! ledArea.contains (pos)) return;
     auto s = proc.getSnapshot();
     if (! s->hasAudio()) return;
     juce::PopupMenu m;
@@ -1886,7 +1944,7 @@ void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 
 void AutoChopAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (ledArea.contains (e.getPosition())) proc.setLoopBpm (0.0);
+    if (ledArea.contains ((e.position / scale).toInt())) proc.setLoopBpm (0.0);
 }
 
 static juce::String fmtBpm (double b)
@@ -1935,7 +1993,7 @@ void AutoChopAudioProcessorEditor::timerCallback()
     const auto s = proc.getSnapshot();
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
-    if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaint (sizeFollow.getBounds().expanded (4)); }
+    if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaintDesign (sizeFollow.getBounds().expanded (24)); }
     for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" } })
     {
         const bool on = proc.apvts.getRawParameterValue (id)->load() > 0.5f;
@@ -1978,13 +2036,14 @@ void AutoChopAudioProcessorEditor::timerCallback()
     styleScreen.repaint();
     if (browser.isVisible()) browser.repaint();
     dragTile.repaint();
-    repaint (ledArea.expanded (12));
-    repaint (secSound);
+    repaintDesign (ledArea.expanded (12));
+    repaintDesign (secSound);
 }
 
 void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    g.drawImage (background, getLocalBounds().toFloat());
+    g.addTransform (juce::AffineTransform::scale (scale));
+    g.drawImage (background, juce::Rectangle<float> (0, 0, (float) W, (float) H));
 
     // Licensed: the licence email in small print beside the LICENSED pill.
     if (proc.licenceInfo.kind == hz::LicenceInfo::pro && proc.licenceInfo.email.isNotEmpty())
@@ -2029,48 +2088,57 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
         g.drawText (t, r.withTrimmedLeft (17.0f), juce::Justification::centredLeft);
     };
     const bool on = proc.unlocked.load();
-    title ({ padX, 375, 80, 20 }, "STYLE", on);
+    title ({ padX, secStyle.getCentreY() - 10, 80, 20 }, "STYLE", on);
     if (! sizeFollow.isVisible())
     {
         const auto zb = sizeKeys.getBounds();
         g.setFont (Fonts::silkMed (11.0f, 0.1f));
         g.setColour (Pal::silkLo);
-        g.drawText ("CHOP SIZE", zb.getX() - 6, zb.getBottom() + 4, zb.getWidth() + 12, 14, juce::Justification::centred);
+        g.drawText ("CHOP SIZE", zb.getX() - 6, zb.getBottom() + 6, zb.getWidth() + 12, 14, juce::Justification::centred);
     }
     if (! chopPanel.isVisible())
     {
-        // (the tabs are in the title row) + a line of help per tab
-        g.setFont (Fonts::silkMed (11.5f, 0.06f));
+        // (the tabs are in the title row) + captions + one short line of help per tab
+        g.setFont (Fonts::silkMed (11.0f, 0.08f));
         g.setColour (Pal::silkLo);
-        auto help = [&] (const juce::String& t, int) { g.drawFittedText (t, secSound.getX(), 592, secSound.getWidth(), 16, juce::Justification::centredLeft, 1, 0.9f); };
-        auto cap = [&] (juce::Component& c, const juce::String& t) { g.drawText (t, c.getX(), c.getBottom() + 3, c.getWidth(), 14, juce::Justification::centred); };
+        auto help = [&] (const juce::String& t) { g.drawFittedText (t, secSound.getX(), secSound.getBottom() - 18, secSound.getWidth(), 16, juce::Justification::centredLeft, 1, 0.85f); };
+        auto cap = [&] (juce::Component& c, const juce::String& t) { g.drawFittedText (t, c.getX() - 4, c.getBottom() + 4, c.getWidth() + 8, 14, juce::Justification::centred, 1, 0.8f); };
         if (tab == tabPitch)
-            help ("CHIPMUNK ON: THE VOICE GOES UP WITH THE PITCH (GARAGE). OFF: SAME VOICE, NEW NOTE. FORMANT: A BIGGER OR SMALLER VOICE.", 0);
+        {
+            cap (chipmunkKey, "VOICE FOLLOWS PITCH"); cap (syncKeys, "TEMPO SYNC");
+            help ("CHIPMUNK ON = THE GARAGE PITCH-UP. OFF = SAME VOICE, NEW NOTE. FORMANT = BIGGER OR SMALLER VOICE.");
+        }
         if (tab == tabVary)
         {
             cap (fillsKey, "ON / OFF"); cap (*fillTypeKeys, "FILL"); cap (*fillEveryKeys, "EVERY (BARS)"); cap (*fillLenKeys, "LENGTH");
-            help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP OR RISE AT THE END OF EVERY 4 OR 8 BARS. RANDOM: SMALL CHANGES, THE SAME EVERY TIME.", 0);
+            help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP OR RISE AT THE END OF EVERY 4 OR 8 BARS.");
         }
         if (tab == tabKeys)
         {
-            cap (*keysModeKeys, "PLAY ON KEYBOARD"); cap (*keyPlayKeys, "KEY"); cap (chokeKey, "");
-            help ("C3 PLAYS SLICE 1, C#3 SLICE 2... (VELOCITY = VOLUME). BELOW C3 TRANSPOSES (C2 = NONE). KEYS STOPS THE PATTERN; KEYS+PATTERN PLAYS BOTH.", 0);
+            cap (*keysModeKeys, "PLAY ON KEYBOARD"); cap (*keyPlayKeys, "KEY"); cap (chokeKey, "NEW KEY CUTS");
+            cap (sliceWavsButton, "EACH SLICE AS A WAV");
+            help ("C3 PLAYS SLICE 1, C#3 SLICE 2... BELOW C3 TRANSPOSES. KEYS STOPS THE PATTERN.");
         }
     }
-    title (secSync, "TEMPO SYNC", on);
     title (secExport, "EXPORT", on);
+    {
+        g.setFont (Fonts::silkMed (11.0f, 0.08f));
+        g.setColour (Pal::silkLo);
+        const auto sb = saveButton.getBounds();
+        g.drawFittedText ("SAVES TO MUSIC / 99HERTZ / AUTOCHOP", sb.getX(), sb.getBottom() + 6, sb.getWidth(), 14, juce::Justification::centred, 1, 0.8f);
+    }
 
     // ── Dial labels + values ──
     for (auto* k : knobs)
     {
         if (! k->slider.isVisible()) continue;
         const auto sb = k->slider.getBounds();
-        auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 48.0f, (float) sb.getBottom() + 12.0f, 96.0f, 16.0f);
+        auto cell = juce::Rectangle<float> ((float) sb.getCentreX() - 46.0f, (float) sb.getBottom() + 10.0f, 92.0f, 16.0f);
         g.setFont (Fonts::silkSemi (13.0f, 0.16f));
         g.setColour (Pal::silk);
-        g.drawText (k->label, cell, juce::Justification::centred);
+        g.drawFittedText (k->label, cell.toNearestInt(), juce::Justification::centred, 1, 0.8f);
         g.setFont (Fonts::led (13.0f, 0.04f));
         g.setColour (Pal::accent);
-        g.drawText (k->value, cell.translated (0, 17.0f), juce::Justification::centred);
+        g.drawFittedText (k->value, cell.translated (0, 17.0f).toNearestInt(), juce::Justification::centred, 1, 0.75f);
     }
 }

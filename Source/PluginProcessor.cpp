@@ -462,7 +462,8 @@ bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, doub
     s->name = name; s->path = path;
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     s->sliceSize = size;
-    s->pattern = ac::generatePattern (s->slices, rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, size);
+    s->pattern = ac::generatePattern (s->slices, rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, size, picks());
+    s->picker = pickerForNew.load();
     if (before != nullptr) pushUndo (*before);   // a new file / RECORD: UNDO brings back what was there (or nothing)
     publish (s);
     return true;
@@ -477,7 +478,11 @@ void AutoChopAudioProcessor::chopWithSeed (uint32_t seed)
     if (! s->hasAudio()) return;
     pushUndo (*s);
     const auto old = s->pattern;
-    s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed, s->sliceSize);
+    // 1.5: a new CHOP steers away from the slices the last one played (the result is saved, so a session stays the same).
+    ac::Picks pk = picks();
+    for (auto& e : old.events) if (std::find (pk.avoid.begin(), pk.avoid.end(), e.slice) == pk.avoid.end()) pk.avoid.push_back (e.slice);
+    s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed, s->sliceSize, pk);
+    s->picker = pk.version;
     ac::keepLocked (s->pattern, old);
     if (std::any_of (old.events.begin(), old.events.end(), [] (const ac::Event& e) { return e.locked; })) s->pattern.edited = true;
     publish (s);
@@ -488,9 +493,10 @@ bool AutoChopAudioProcessor::swapSlices (std::optional<uint32_t> seed)
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        auto np = ac::swapSlices (s.pattern, s.slices, s.source->rate, sd);
+        auto np = ac::swapSlices (s.pattern, s.slices, s.source->rate, sd, pickerForNew.load());
         if (np == s.pattern) return false;
         s.pattern = np;
+        s.picker = pickerForNew.load();
         return true;
     });
 }
@@ -500,7 +506,8 @@ bool AutoChopAudioProcessor::newRhythm (std::optional<uint32_t> seed)
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        s.pattern = ac::newRhythm (s.pattern, s.slices, s.source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, s.sliceSize);
+        s.pattern = ac::newRhythm (s.pattern, s.slices, s.source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, s.sliceSize, pickerForNew.load());
+        s.picker = pickerForNew.load();
         return true;
     });
 }
@@ -633,6 +640,7 @@ bool AutoChopAudioProcessor::applyRhythm (const juce::var& j, juce::String& erro
     pat.edited = true;
     ac::tidyPattern (pat, n);
     s->pattern = pat;
+    s->picker = pickerForNew.load();
     publish (s);
     return true;
 }
@@ -660,7 +668,8 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
         if (sl.empty()) return;   // (the panel saved an UNDO step before it changed CHOP SIZE)
         s->slices = std::move (sl);
         s->sliceSize = size;
-        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, size);
+        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, size, picks());
+        s->picker = pickerForNew.load();
         publish (s);
         return;
     }
@@ -671,7 +680,8 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
     else
     {
         // a new style replaces the pattern: the panel saved an UNDO step before it changed STYLE
-        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, c->sliceSize);
+        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, c->sliceSize, picks());
+        s->picker = pickerForNew.load();
     }
     publish (s);
 }
@@ -764,7 +774,8 @@ bool AutoChopAudioProcessor::setSliceCount (int n)
         auto sl = ac::resliceTo (s.source->buf, s.source->rate, s.loopBpm, n);
         if (sl.empty() || sl.size() == s.slices.size()) return false;
         s.slices = std::move (sl);
-        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize);
+        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize, picks());
+        s.picker = pickerForNew.load();
         return true;
     });
 }
@@ -779,7 +790,8 @@ bool AutoChopAudioProcessor::resetSlices()
         for (size_t i = 0; same && i < sl.size(); ++i) same = sl[i].start == s.slices[i].start && sl[i].end == s.slices[i].end;
         if (same) return false;
         s.slices = std::move (sl);
-        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize);
+        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize, picks());
+        s.picker = pickerForNew.load();
         return true;
     });
 }
@@ -1043,6 +1055,7 @@ void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         chopTree.setProperty ("slices", sl, nullptr);
         chopTree.setProperty ("pattern", s->pattern.toString(), nullptr);
         chopTree.setProperty ("sliceSize", s->sliceSize, nullptr);
+        chopTree.setProperty ("picker", s->picker, nullptr);   // 1.5 (absent = a 1.4-or-older session)
 
         juce::MemoryOutputStream mo (audioBlob, false);
         {
@@ -1061,6 +1074,7 @@ void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         }
     }
     chopTree.setProperty ("sizeHeld", sizeHeld.load(), nullptr);
+    chopTree.setProperty ("uiScale", (double) uiScale.load(), nullptr);
     state.appendChild (chopTree, nullptr);
 
     juce::MemoryBlock xmlBlock;
@@ -1141,12 +1155,14 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
             s->sliceSize = juce::jlimit (0, ac::numSizes - 1, (int) chopTree.getProperty ("sliceSize", ac::sizeSyllable));   // before 1.3: syllables
             if (s->slices.empty()) s->slices = ac::sliceAudioSized (src->buf, rate, s->loopBpm, s->sliceSize);
             s->pattern = ac::Pattern::fromString (chopTree["pattern"].toString());
+            s->picker = juce::jlimit (ac::pickerLegacy, ac::pickerSpread, (int) chopTree.getProperty ("picker", ac::pickerLegacy));   // older sessions: RANDOM as before
             bool ok = s->pattern.bars > 0;
             for (auto& e : s->pattern.events) if (e.slice >= (int) s->slices.size()) ok = false;
             if (! ok)
             {
                 const auto styleIdx = (int) tree.getChildWithProperty ("id", "style").getProperty ("value", 0);
-                s->pattern = ac::generatePattern (s->slices, rate, styleIdx, 2, s->pattern.seed, s->sliceSize);
+                s->pattern = ac::generatePattern (s->slices, rate, styleIdx, 2, s->pattern.seed, s->sliceSize, picks());
+                s->picker = pickerForNew.load();
             }
         }
     }
@@ -1156,6 +1172,7 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
         publish (s);
     }
     sizeHeld.store ((bool) chopTree.getProperty ("sizeHeld", false));
+    uiScale.store (juce::jlimit (0.8f, 1.6f, (float) (double) chopTree.getProperty ("uiScale", 1.0)));
     const bool hadSize = tree.getChildWithProperty ("id", "size").isValid();
     apvts.replaceState (tree);
     if (! hadSize)   // a session from before 1.3: keep its exact sound (FADE 0 = the old edges)

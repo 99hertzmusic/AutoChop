@@ -199,6 +199,7 @@ public:
     void showBrowser (bool b) { browser.setVisible (b); if (b) browser.toFront (false); }
     void openChopAt (int eventIndex) { display.selectEvent (eventIndex); openChop(); }
     void showTabForTest (int t) { showTab (t); }
+    float uiScaleForTest() const { return scale; }
 
 private:
     struct Knob
@@ -247,6 +248,8 @@ private:
     juce::OwnedArray<Knob> knobs;
     std::unique_ptr<juce::FileChooser> chooser;
 
+    float scale = 1.0f;                              // window size / design size (1.5: resizable)
+    void repaintDesign (juce::Rectangle<int> designArea);
     juce::Image background;
     juce::Rectangle<int> ledArea, secStyle, secSound, secSync, secExport;
     juce::String ledLabel, ledText, ledRightLabel, ledRightText, flashText;

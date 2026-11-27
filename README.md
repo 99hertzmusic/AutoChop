@@ -6,7 +6,9 @@ Test vocals in `Test/vocals/` are our own, made with VocalMaker (Kokoro TTS, Apa
 
 Product page: https://99hertz.com/autochop
 
-AutoChop is an audio effect plugin (VST3 and AU on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8. AU: `aufx ACfx Hz99` (1.0 and 1.1 were the instrument `aumu ACop Hz99`; the code changed so the two never clash).
+AutoChop is an instrument plugin (VST3 and AU on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8. AU: `aumu ACop Hz99` (1.2 was briefly an audio effect, `aufx ACfx`).
+
+1.5: slice picks spread over the whole vocal (a different main slice per CHOP / SLICES, new slices in bars 3-4 and 7-8, RANDOM can reach any slice; older sessions keep their pattern and RANDOM), and a bigger, resizable window (80-160 %). `AutoChopTest variety <dir>` measures slice variety.
 
 Copyright (c) 2026 99 Hertz Limited
 

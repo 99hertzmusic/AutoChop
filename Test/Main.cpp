@@ -795,6 +795,7 @@ static void legacy (const juce::File& dir)
         for (int style = 0; style < 5; ++style)
         {
             auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
+            p->pickerForNew = ac::pickerLegacy;   // 1.5: the 1.0 slice picker (a 1.0 session's pattern is saved, so it loads like this)
             setParam (*p, "style", (float) style); setParam (*p, "bars", 2);
             setParam (*p, "swing", ac::styleSwing (style)); setParam (*p, "space", ac::styleSpace (style)); setParam (*p, "move", 0.0f);
             const char* names[] = { "90s-piano-house", "prospa-rum-coke", "miami-1980s" };
@@ -1898,6 +1899,7 @@ static void v14Tests (const juce::File& outDir)
             setParam (*p, "space", 0); setParam (*p, "sync", ac::syncOff); setParam (*p, "pitch", 5.0f); setParam (*p, "chipmunk", chip ? 1.0f : 0.0f);
             setParam (*p, "fade", 0); setParam (*p, "gate", 100);
             p->loadAudio (vowel, sr, "vowel 120bpm.wav", {}, 3);
+            for (int k = 0; k < (int) p->getSnapshot()->pattern.events.size(); ++k) p->editChop (k, [] (ac::Event& e) { e.semis = 0; }, false);   // only PITCH moves it
             p->ensureVariants();
             juce::AudioBuffer<float> out; p->render (out, sr, 120.0);
             return out;
@@ -2017,6 +2019,7 @@ static void editorFuzz()
 static void snapshots (const juce::File& outDir)
 {
     std::printf ("\n== UI snapshots ==\n");
+    float snapScale = 1.0f;   // 1.5: the window scales; also checked at the smallest size
     auto snap = [&] (const char* name, int licKind, const char* panel, bool vocal, std::function<void (ACP&)> setup,
                      std::function<void (AutoChopAudioProcessorEditor&)> ui = nullptr)
     {
@@ -2025,6 +2028,7 @@ static void snapshots (const juce::File& outDir)
         if (setup) setup (*p);
         if (vocal) runRealtime (*p, 126.0, (juce::int64) (SR * 3.3), 512);   // mid-pattern so the playhead + active chop show
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        if (snapScale != 1.0f) ed->setSize (juce::roundToInt (1120 * snapScale), juce::roundToInt (700 * snapScale));
         if (auto* t = dynamic_cast<juce::Timer*> (ed.get())) for (int i = 0; i < 3; ++i) t->timerCallback();
         p->uiPlaying.store (vocal && p->unlocked.load());
         ProPanel* pp = nullptr;
@@ -2037,14 +2041,17 @@ static void snapshots (const juce::File& outDir)
         // Overlap check: no two visible controls intersect, all inside the window.
         int overlaps = 0;
         juce::Array<juce::Component*> kids;
-        for (auto* c : ed->getChildren()) if (c->isVisible() && c != pp && c != br) kids.add (c);
+        for (auto* c : ed->getChildren()) if (c->isVisible() && c != pp && c != br && dynamic_cast<juce::ResizableCornerComponent*> (c) == nullptr) kids.add (c);
+        const auto designArea = juce::Rectangle<int> (0, 0, 1120, 700);   // children keep design-unit bounds (scaled by a transform)
         for (int i = 0; i < kids.size(); ++i)
         {
-            if (! ed->getLocalBounds().contains (kids[i]->getBounds())) ++overlaps;
-            for (int j = i + 1; j < kids.size(); ++j) if (kids[i]->getBounds().intersects (kids[j]->getBounds())) ++overlaps;
+            auto nm = [] (juce::Component* c) { auto* b = dynamic_cast<juce::Button*> (c); return b ? b->getButtonText() : juce::String (typeid (*c).name()) + " " + c->getBounds().toString(); };
+            if (! designArea.contains (kids[i]->getBounds())) { ++overlaps; std::printf ("    outside: %s\n", nm (kids[i]).toRawUTF8()); }
+            for (int j = i + 1; j < kids.size(); ++j)
+                if (kids[i]->getBounds().intersects (kids[j]->getBounds())) { ++overlaps; std::printf ("    overlap: %s / %s\n", nm (kids[i]).toRawUTF8(), nm (kids[j]).toRawUTF8()); }
         }
         check (overlaps == 0, juce::String (name) + ": no overlapping controls");
-        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, snapScale < 1.0f ? 1.0f : 2.0f);
         juce::FileOutputStream fo (outDir.getChildFile (name));
         fo.setPosition (0); fo.truncate();
         juce::PNGImageFormat().writeImageToStream (img, fo);
@@ -2085,6 +2092,25 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-20-keys-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "keys", 2); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (3); });
     snap ("ui-12-jersey-club.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::jerseyClub); setParam (p, "move", 50); p.regenerateIfNeeded(); }, nullptr);
+    snap ("ui-21-keys-slice-names.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "size", ac::sizeSyllable); p.setSliceCount (14); setParam (p, "keys", 1); }, nullptr);
+    snap ("ui-22-browser-hover-hint.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::drumAndBass); setParam (p, "bars", 3); p.regenerateIfNeeded(); }, nullptr);
+    // 1.5: every tab at the smallest window size (80 %)
+    snapScale = 0.8f;
+    snap ("small-1-sound.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::stutterHouse); p.regenerateIfNeeded(); }, nullptr);
+    snap ("small-2-pitch.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.5f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
+    snap ("small-3-vary.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "fills", 1); setParam (p, "random", 30); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (2); });
+    snap ("small-4-keys.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "keys", 2); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (3); });
+    snap ("small-5-chop-controls.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
+          { setParam (p, "style", ac::stutterHouse); p.regenerateIfNeeded(); p.editChop (2, [] (ac::Event& e) { e.semis = 7; e.roll = ac::roll32; }); },
+          [] (AutoChopAudioProcessorEditor& e) { e.openChopAt (2); });
+    snap ("small-6-style-browser.png", hz::LicenceInfo::pro, nullptr, true, nullptr, [] (AutoChopAudioProcessorEditor& e) { e.showBrowser (true); });
+    snap ("small-7-licence-panel.png", hz::LicenceInfo::none, "", true, nullptr);
+    snapScale = 1.6f;
+    snap ("large-1-sound.png", hz::LicenceInfo::pro, nullptr, true, nullptr, nullptr);
+    snapScale = 1.0f;
     // Licence states (Launch prep renders)
     snap ("licence-1-free.png", hz::LicenceInfo::none, nullptr, true, nullptr);
     snap ("licence-2-free-panel.png", hz::LicenceInfo::none, "", true, nullptr);
@@ -2127,11 +2153,162 @@ static void debugClick()
     auto s = p->getSnapshot();
     for (auto& sl : s->slices) std::printf ("slice %d-%d\n", sl.start, sl.end);
 }
+// ── 1.5: the slice picker spreads over the whole vocal; old sessions keep their sound ──
+static void v15Tests()
+{
+    std::printf ("\n== 1.5 Slice variety ==\n");
+    auto distinct = [] (const ac::Pattern& p) { std::set<int> u; for (auto& e : p.events) u.insert (e.slice); return u; };
+    // Use the longest test vocal at SYLLABLE so there are plenty of slices.
+    auto p = makeProc();
+    setParam (*p, "bars", 3); setParam (*p, "style", ac::stutterHouse);
+    loadVocal (*p, 1, 77); p->regenerateIfNeeded();
+    const int n = (int) p->getSnapshot()->slices.size();
+    // "Loud enough" slices (-12 dB or louder than the loudest): 1.5 skips quiet breaths and tails on purpose.
+    std::set<int> loud;
+    { float mx = 0; for (auto& x : p->getSnapshot()->slices) mx = juce::jmax (mx, x.rms);
+      for (int i = 0; i < n; ++i) if (p->getSnapshot()->slices[(size_t) i].rms >= 0.25f * mx) loud.insert (i); }
+    auto loudUsed = [&] (const std::set<int>& u) { int c = 0; for (int x : u) if (loud.count (x)) ++c; return c; };
+    {
+        int total = 0, legacyTotal = 0, cases = 0;
+        for (int style = 0; style < ac::numStyles; ++style)
+            for (uint32_t seed = 1; seed <= 6; ++seed)
+            {
+                auto s = p->getSnapshot();
+                ac::Picks old; old.version = ac::pickerLegacy;
+                const auto a = ac::generatePattern (s->slices, s->source->rate, style, 8, seed);
+                const auto b = ac::generatePattern (s->slices, s->source->rate, style, 8, seed, ac::sizeSyllable, old);
+                total += (int) distinct (a).size(); legacyTotal += (int) distinct (b).size(); ++cases;
+            }
+        check (total > legacyTotal * 3 / 2, "8 bars use more of the vocal: " + juce::String (total / (double) cases, 1) + " slices a pattern vs 1.4's "
+                                              + juce::String (legacyTotal / (double) cases, 1) + " (of " + juce::String (n) + ")");
+    }
+    {
+        // CHOP pressed again: a new main slice, and over a few presses most of the vocal gets used (1.4: the same few).
+        auto top = [] (const ac::Pattern& pt) { std::map<int, int> c; for (auto& e : pt.events) ++c[e.slice]; int t = -1, b = 0; for (auto& [k, x] : c) if (x > b) { b = x; t = k; } return t; };
+        auto pressChop = [&] (ACP& q, int& newTop, std::set<int>& uni)
+        {
+            newTop = 0;
+            for (int r = 0; r < 8; ++r)
+            {
+                const int before = top (q.getSnapshot()->pattern);
+                q.chopWithSeed (300u + (uint32_t) r);
+                const auto& pt = q.getSnapshot()->pattern;
+                if (top (pt) != before) ++newTop;
+                for (auto& e : pt.events) uni.insert (e.slice);
+            }
+        };
+        auto old = makeProc(); old->pickerForNew = ac::pickerLegacy;
+        setParam (*old, "bars", 3); setParam (*old, "style", ac::stutterHouse); loadVocal (*old, 1, 77); old->regenerateIfNeeded();
+        int nt = 0, ntOld = 0; std::set<int> uni, uniOld;
+        pressChop (*p, nt, uni); pressChop (*old, ntOld, uniOld);
+        // (quiet breaths and tails are skipped on purpose, so not every slice is expected)
+        check (nt >= 6 && nt > ntOld && loudUsed (uni) * 10 >= (int) loud.size() * 7 && loudUsed (uni) >= loudUsed (uniOld),
+               "8 CHOP presses: new main slice " + juce::String (nt) + " times (1.4: " + juce::String (ntOld) + "), " + juce::String (loudUsed (uni)) + " of the "
+               + juce::String ((int) loud.size()) + " loud slices used (1.4: " + juce::String (loudUsed (uniOld)) + "; " + juce::String (n - (int) loud.size()) + " quiet ones skipped)");
+        // Same seed from the same place = the same pattern (repeatable).
+        auto q1 = makeProc(), q2 = makeProc();
+        for (auto* q : { q1.get(), q2.get() }) { setParam (*q, "bars", 3); setParam (*q, "style", ac::ukGarage); loadVocal (*q, 1, 77); q->regenerateIfNeeded(); q->chopWithSeed (5); q->chopWithSeed (6); }
+        check (q1->getSnapshot()->pattern == q2->getSnapshot()->pattern, "CHOP is repeatable: the same presses give the same pattern");
+    }
+    {
+        // SLICES key: the most-played slice changes, and over a few presses most of the vocal gets used.
+        int changedTop = 0; std::set<int> su;
+        for (int r = 0; r < 8; ++r)
+        {
+            auto top = [] (const ac::Pattern& pt) { std::map<int, int> c; for (auto& e : pt.events) ++c[e.slice]; int t = -1, b = 0; for (auto& [k, x] : c) if (x > b) { b = x; t = k; } return t; };
+            const auto pat0 = p->getSnapshot()->pattern;
+            p->swapSlices (900u + (uint32_t) r);
+            const auto pat1 = p->getSnapshot()->pattern;
+            if (top (pat0) != top (pat1)) ++changedTop;
+            for (auto& e : pat1.events) su.insert (e.slice);
+        }
+        check (changedTop >= 6 && loudUsed (su) * 10 >= (int) loud.size() * 7, "SLICES: new main slice on " + juce::String (changedTop) + " of 8 presses, " + juce::String (loudUsed (su)) + " of the " + juce::String ((int) loud.size()) + " loud slices used");
+    }
+    {
+        // RANDOM (1.5 patterns) can reach slices the pattern doesn't play; a 1.4 session keeps 1.4's RANDOM.
+        auto s = p->getSnapshot();
+        const auto used = distinct (s->pattern);
+        std::set<int> reached, legacyReached; bool inRange = true;
+        for (juce::int64 bar = 0; bar < 64; ++bar)
+            for (int k = 0; k < (int) s->pattern.events.size(); ++k)
+            {
+                const auto v = ac::varyChop (s->pattern, k, bar, 60.0f, ac::pickerSpread);
+                if (v.slice >= 0) { inRange = inRange && v.slice < n && v.slice != s->pattern.events[(size_t) k].slice; reached.insert (v.slice); }
+                const auto w = ac::varyChop (s->pattern, k, bar, 60.0f, ac::pickerLegacy);
+                if (w.slice >= 0) legacyReached.insert (w.slice);
+            }
+        int outside = 0; for (int x : reached) if (! used.count (x)) ++outside;
+        int legacyOutside = 0; for (int x : legacyReached) if (! used.count (x)) ++legacyOutside;
+        check (inRange && outside >= 3 && legacyOutside == 0, "RANDOM reaches " + juce::String (outside) + " slices the pattern doesn't play (1.4 sessions: " + juce::String (legacyOutside) + ", as before)");
+    }
+    {
+        // Sessions: a 1.5 session saves its picker; a session without one (1.4 and older) loads as picker 1 and sounds the same.
+        auto a = makeProc();
+        setParam (*a, "style", ac::stutterHouse); setParam (*a, "random", 50.0f);
+        loadVocal (*a, 0, 4242); a->regenerateIfNeeded();
+        juce::MemoryBlock st; a->getStateInformation (st);
+        auto b = makeProc(); b->setStateInformation (st.getData(), (int) st.getSize());
+        check (b->getSnapshot()->picker == ac::pickerSpread, "a 1.5 session keeps the 1.5 picker");
+        // Strip the picker property, as a 1.4 session would have it.
+        auto old = makeProc();
+        old->pickerForNew = ac::pickerLegacy;
+        setParam (*old, "style", ac::stutterHouse); setParam (*old, "random", 50.0f);
+        loadVocal (*old, 0, 4242); old->regenerateIfNeeded();
+        juce::MemoryBlock st2; old->getStateInformation (st2);
+        juce::MemoryInputStream in (st2, false);
+        in.readInt(); in.readInt(); const auto xs = in.readInt64();
+        juce::MemoryBlock xb; in.readIntoMemoryBlock (xb, (size_t) xs);
+        const auto as = in.readInt64(); juce::MemoryBlock ab; in.readIntoMemoryBlock (ab, (size_t) as);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (xb.getData(), (int) xb.getSize());
+        if (auto* chop = xml->getChildByName ("Chop")) chop->removeAttribute ("picker");
+        juce::MemoryBlock xb2; juce::AudioProcessor::copyXmlToBinary (*xml, xb2);
+        juce::MemoryBlock rebuilt;
+        {
+            juce::MemoryInputStream hdr (st2, false); const int magic = hdr.readInt(); const int ver = hdr.readInt();
+            juce::MemoryOutputStream o (rebuilt, false);
+            o.writeInt (magic); o.writeInt (ver); o.writeInt64 ((juce::int64) xb2.getSize()); o.write (xb2.getData(), xb2.getSize());
+            o.writeInt64 ((juce::int64) ab.getSize()); o.write (ab.getData(), ab.getSize());
+        }
+        auto c = makeProc(); c->setStateInformation (rebuilt.getData(), (int) rebuilt.getSize());
+        check (c->getSnapshot()->picker == ac::pickerLegacy && c->getSnapshot()->pattern == old->getSnapshot()->pattern,
+               "a 1.4 session loads with its own pattern and 1.4's RANDOM");
+        juce::AudioBuffer<float> ra, rc;
+        old->render (ra, SR, 126.0); c->render (rc, SR, 126.0);
+        float d = ra.getNumSamples() == rc.getNumSamples() ? 0.0f : 1.0f;
+        for (int ch = 0; ch < 2 && d == 0.0f; ++ch) for (int i = 0; i < ra.getNumSamples(); ++i) d = juce::jmax (d, std::abs (ra.getSample (ch, i) - rc.getSample (ch, i)));
+        check (d == 0.0f, "a 1.4 session with RANDOM 50 sounds exactly as it did (max diff " + juce::String (d) + ")");
+        c->chopWithSeed (12);
+        check (c->getSnapshot()->picker == ac::pickerSpread, "a new CHOP in an old session uses the 1.5 picker");
+    }
+}
+
+#include "Variety.h"
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 2 && juce::String (argv[1]) == "clickscan") { variety::clickScan (juce::String (argv[2]).getIntValue(), argc > 3 ? juce::String (argv[3]).getFloatValue() : 0.0f); return 0; }
+    if (argc > 1 && juce::String (argv[1]) == "slicesdbg")
+    {
+        for (int v = 0; v < 3; ++v)
+            for (int size = 0; size < 3; ++size)
+            {
+                auto p = makeProc(); setParam (*p, "size", (float) size); loadVocal (*p, v, 1);
+                auto s = p->getSnapshot(); const double r = s->source->rate;
+                std::printf ("%s size %d (%.2fs, %.1f bpm): ", vocalNames[v], size, s->source->buf.getNumSamples() / r, s->loopBpm);
+                for (auto& x : s->slices) std::printf ("[%.2f-%.2f] ", x.start / r, x.end / r);
+                std::printf ("\n");
+            }
+        return 0;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "variety")
+    {
+        const juce::File d (argc > 2 ? juce::String (argv[2]) : juce::File::getCurrentWorkingDirectory().getFullPathName());
+        variety::run (d, false); variety::run (d, true); variety::wavs (d, false); variety::wavs (d, true); return 0;
+    }
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
+    if (argc > 1 && juce::String (argv[1]) == "v15") { v15Tests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "v14") { v14Tests (juce::File::getSpecialLocation (juce::File::tempDirectory)); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "latedbg")
     {
@@ -2211,6 +2388,7 @@ int main (int argc, char** argv)
     syncTests();
     swapTests (outDir);
     v14Tests (outDir);
+    v15Tests();
     editorFuzz();
     if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); v14Demos (outDir.getChildFile ("demos").getChildFile ("06 new in 1.4")); }
     snapshots (outDir);

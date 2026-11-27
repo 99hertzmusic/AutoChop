@@ -71,6 +71,9 @@ public:
     std::atomic<int> grabBarsUi { 2 };
     juce::String takeMessage() { const juce::SpinLock::ScopedLockType l (msgLock); auto m = pendingMessage; pendingMessage = {}; return m; }
     void chop();                                 // CHOP key: new random pattern in the current style
+    // 1.5: slice picker for every new pattern (2 = spread; tests set 1 to reproduce 1.4 / 1.0 exactly).
+    std::atomic<int> pickerForNew { ac::pickerSpread };
+    ac::Picks picks() const { ac::Picks p; p.version = pickerForNew.load(); return p; }
     void chopWithSeed (uint32_t seed);
     // SLICES: new slices, same rhythm. RHYTHM: new rhythm, same slices. Both keep locked chops; both undo.
     bool swapSlices (std::optional<uint32_t> seed = {});
@@ -82,6 +85,7 @@ public:
     void setSizeByHand (int size);
     void followStyleSize();
     std::atomic<bool> sizeHeld { false };
+    std::atomic<float> uiScale { 1.0f };   // 1.5: the window size (saved with the session)
 
     // ── MY RHYTHMS: saved rhythms (JSON in Music/99Hertz/AutoChop/Rhythms) ──
     static juce::File rhythmFolder();

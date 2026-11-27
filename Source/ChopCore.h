@@ -103,8 +103,22 @@ struct Pattern
     static Pattern fromString (const juce::String&);
 };
 
-// size = CHOP SIZE: SYLLABLE uses the 1.0 / 1.1 style patterns (unchanged); WORD / PHRASE use word patterns.
-Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size = sizeSyllable);
+// 1.5 SLICE PICKER. 1 = 1.0-1.4: the strongest slice ("hook") always leads and the rest are weighted towards the same
+// few loud slices, so every CHOP / SLICES press landed on nearly the same slices. 2 (1.5, the default): the hook is
+// picked per seed among the strong slices, the others come from different parts of the vocal, bars 3-4 and 7-8 answer
+// with new slices, a re-roll steers away from the slices you just had, and RANDOM can reach any slice.
+#define AC_PICKER_V2 1
+inline constexpr int pickerLegacy = 1, pickerSpread = 2;
+struct Picks
+{
+    int version = pickerSpread;
+    std::vector<int> avoid;       // slices the last pattern played (CHOP / SLICES steer away from them)
+};
+
+// size = CHOP SIZE: SYLLABLE uses the 1.0 / 1.1 style patterns; WORD / PHRASE use word patterns.
+// With picks.version = pickerLegacy it is exactly 1.4 (1.0 at SYL: the original five styles bit-for-bit).
+Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size = sizeSyllable,
+                         const Picks& picks = {});
 
 // Slices at a CHOP SIZE: syllables (sliceAudio), or syllables grouped into words / phrases at pauses and dips.
 std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size);
@@ -113,9 +127,9 @@ std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr
 // SLICES (1.3.1): new slices, same rhythm. Every chop keeps its step, length, repeats, pitch, pan, volume, reverse;
 // only WHICH slice plays changes. A slice used several times maps to one new slice, so repeats stay repeats.
 // Uses the style pickers' weighting (the hook first). Locked chops keep theirs.
-Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed);
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker = pickerSpread);
 // RHYTHM (1.3.1): a new rhythm in the style, playing the slices the pattern uses now. Locked chops stay.
-Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size);
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker = pickerSpread);
 // Put the locked chops of `from` back into `p` (they replace whatever is on their step).
 void keepLocked (Pattern& p, const Pattern& from);
 // The strongest slice (what the styles treat as the hook).
@@ -127,7 +141,8 @@ int hookSlice (const std::vector<Slice>& slices, double sr);
 std::vector<Pattern> makeFills (const Pattern& p, const std::vector<Slice>& slices, double sr);
 // RANDOM: a small, repeatable change to one chop in one bar (the same bar always gets the same change).
 struct Vary { bool skip = false; int rollSubs = 0, slice = -1, semis = 0, pan = 0; };
-Vary varyChop (const Pattern& p, int eventIndex, juce::int64 bar, float amount);
+// picker 2 (1.5): the swapped slice can be any slice of the vocal; 1 (1.4 sessions): only slices the pattern plays.
+Vary varyChop (const Pattern& p, int eventIndex, juce::int64 bar, float amount, int picker = pickerLegacy, const std::vector<Slice>* slices = nullptr);
 // FORMANT: moves the vocal's formants (the "size" of the voice) by `semitones`, keeping its pitch and timing.
 void formantShift (const juce::AudioBuffer<float>& in, double sr, double semitones, juce::AudioBuffer<float>& out);
 

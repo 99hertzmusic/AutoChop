@@ -569,9 +569,65 @@ struct Gen
         hook = (int) (std::max_element (score.begin(), score.end()) - score.begin());
     }
 
+    // 1.5 (picker 2): steer away from `avoid` (the slices the last pattern played).
+    void useSpread (const std::vector<int>& avoid)
+    {
+        spread = true;
+        away.assign (sl.size(), 1.0);
+        int n = 0; for (int a : avoid) if (a >= 0 && a < (int) sl.size() && away[(size_t) a] == 1.0) { away[(size_t) a] = 0.2; ++n; }
+        if (n >= (int) sl.size()) away.assign (sl.size(), 1.0);   // everything was used: nothing to steer from
+    }
+
+    // 1.5: the hook is any strong slice (not always the strongest), the others one from each part of the vocal.
+    std::vector<int> spreadPalette (int k, bool preferLong)
+    {
+        const int n = (int) sl.size();
+        std::vector<double> w = score;
+        if (preferLong) for (int i = 0; i < n; ++i) w[(size_t) i] *= juce::jmin (2.0, sl[(size_t) i].length() / sr);
+        const double mx = *std::max_element (w.begin(), w.end());
+        // Only "decent" slices (not a quiet breath or tail): -12 dB or louder than the loudest.
+        float maxRms = 1e-9f; for (auto& x : sl) maxRms = juce::jmax (maxRms, x.rms);
+        auto decent = [&] (int i) { return sl[(size_t) i].rms >= 0.25f * maxRms && w[(size_t) i] >= 0.25 * mx; };
+        std::vector<double> hw ((size_t) n, 0.0);
+        for (int i = 0; i < n; ++i) if (w[(size_t) i] >= 0.45 * mx && decent (i)) hw[(size_t) i] = w[(size_t) i] * away[(size_t) i];
+        int h = rng.pick (hw);
+        if (h < 0) h = (int) (std::max_element (w.begin(), w.end()) - w.begin());
+        hook = h;
+        std::vector<int> pal { h }, others;
+        k = juce::jmin (k, n);
+        std::vector<bool> taken ((size_t) n, false); taken[(size_t) h] = true;
+        // (a zone with no decent slice is skipped; the rest of the vocal fills in)
+        auto pickIn = [&] (int lo, int hi)
+        {
+            std::vector<double> z ((size_t) n, 0.0);
+            for (int i = lo; i < hi; ++i) if (! taken[(size_t) i] && decent (i)) z[(size_t) i] = std::sqrt (w[(size_t) i]) * away[(size_t) i];
+            int j = rng.pick (z);
+            if (j < 0 && lo == 0 && hi == n)   // nothing decent left anywhere: take the best of the rest
+                for (int i = 0; i < n; ++i) if (! taken[(size_t) i] && (j < 0 || w[(size_t) i] > w[(size_t) j])) j = i;
+            return j;
+        };
+        for (int zn = 0; zn < k && (int) (pal.size() + others.size()) < k; ++zn)   // one per zone of the vocal (the hook's zone is done)
+        {
+            const int lo = zn * n / k, hi = (zn + 1) * n / k;
+            if (h >= lo && h < hi) continue;
+            const int j = pickIn (lo, hi);
+            if (j >= 0) { others.push_back (j); taken[(size_t) j] = true; }
+        }
+        while ((int) (pal.size() + others.size()) < k)
+        {
+            const int j = pickIn (0, n);
+            if (j < 0) break;
+            others.push_back (j); taken[(size_t) j] = true;
+        }
+        for (int i = (int) others.size() - 1; i > 0; --i) std::swap (others[(size_t) i], others[(size_t) rng.below (i + 1)]);   // any part can answer
+        pal.insert (pal.end(), others.begin(), others.end());
+        return pal;
+    }
+
     // A few slices to build the pattern from; the hook (strongest slice) always comes first.
     std::vector<int> palette (int k, bool preferLong)
     {
+        if (spread && ! sl.empty()) return spreadPalette (k, preferLong);
         std::vector<int> pal;
         std::vector<double> w = score;
         if (preferLong)
@@ -617,6 +673,8 @@ struct Gen
     std::vector<double> score;
     int hook = 0;
     std::map<int, int> lastUsed;
+    bool spread = false;
+    std::vector<double> away;   // 1 = free, 0.2 = played last time (spread only)
 };
 
 using Bar = std::vector<Event>;   // ticks relative to the bar start
@@ -1302,8 +1360,47 @@ std::vector<Bar> gen_words (Gen& g, int bars, int style, bool phrase)
 }
 } // namespace
 
-Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size)
+// 1.5: longer patterns answer with new slices. 2-bar blocks: A | A' (4 bars), A | A' | A | A'' (8 bars). Every slice the
+// block plays except the hook moves to a slice the pattern doesn't use yet (the hook too if it's the only one).
+static void spreadBlocks (Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, const std::vector<int>& avoid)
 {
+    const int n = (int) slices.size();
+    if (p.bars < 4 || n < 2) return;
+    Gen g (slices, sr, ((uint64_t) seed << 8) ^ 0xB10C5ull ^ (uint64_t) p.style * 104729u);
+    g.useSpread (avoid);
+    std::map<int, int> count;
+    for (auto& e : p.events) ++count[e.slice];
+    int hook = p.events.empty() ? 0 : p.events.front().slice, best = -1;
+    for (auto& [k, c] : count) if (c > best) { best = c; hook = k; }
+    std::vector<bool> taken ((size_t) n, false);
+    for (auto& [k, c] : count) taken[(size_t) k] = true;
+    for (int blk = 1; blk < p.bars / 2; blk += 2)
+    {
+        std::map<int, int> map;
+        const int from = blk * 2 * ticksPerBar, to = from + 2 * ticksPerBar;
+        std::vector<int> used;
+        for (auto& e : p.events) if (e.tick >= from && e.tick < to && std::find (used.begin(), used.end(), e.slice) == used.end()) used.push_back (e.slice);
+        const bool onlyHook = std::all_of (used.begin(), used.end(), [&] (int u) { return u == hook; });
+        for (int u : used)
+        {
+            if (u == hook && ! onlyHook) continue;
+            std::vector<double> w ((size_t) n, 0.0);
+            const double mxs = *std::max_element (g.score.begin(), g.score.end());
+            float mxr = 1e-9f; for (auto& x : slices) mxr = juce::jmax (mxr, x.rms);
+            auto ok = [&] (int i) { return g.score[(size_t) i] >= 0.25 * mxs && slices[(size_t) i].rms >= 0.25f * mxr; };
+            for (int i = 0; i < n; ++i) if (! taken[(size_t) i] && ok (i)) w[(size_t) i] = std::sqrt (g.score[(size_t) i]) * g.away[(size_t) i];
+            int j = g.rng.pick (w);
+            if (j < 0) { for (int i = 0; i < n; ++i) w[(size_t) i] = i == u || ! ok (i) ? 0.0 : std::sqrt (g.score[(size_t) i]); j = g.rng.pick (w); }   // all used: any other decent one
+            if (j < 0) continue;
+            map[u] = j; taken[(size_t) j] = true;
+        }
+        for (auto& e : p.events) if (e.tick >= from && e.tick < to) { auto it = map.find (e.slice); if (it != map.end()) e.slice = it->second; }
+    }
+}
+
+Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, const Picks& picks)
+{
+    const bool spread = picks.version >= pickerSpread;
     Pattern p;
     p.style = juce::jlimit (0, numStyles - 1, style);
     p.bars = bars >= 8 ? 8 : (bars >= 4 ? 4 : (bars >= 2 ? 2 : 1));
@@ -1312,11 +1409,13 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
     if (slices.empty() || sr <= 0) return p;
 
     Gen g (slices, sr, ((uint64_t) seed << 8) ^ (uint64_t) (p.style * 7919 + p.bars));
+    if (spread) g.useSpread (picks.avoid);
     std::vector<Bar> barList;
     p.words = size == sizeWord || size == sizePhrase;
     if (p.words)
     {
         Gen gw (slices, sr, ((uint64_t) seed << 8) ^ (uint64_t) (p.style * 7919 + p.bars) ^ (size == sizePhrase ? 0x5A5A5A5ull : 0xA5A5A5Aull));
+        if (spread) gw.useSpread (picks.avoid);
         barList = gen_words (gw, p.bars, p.style, size == sizePhrase);
     }
     else switch (p.style)
@@ -1358,6 +1457,7 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
     }
     for (auto& e : uniq) e.len = juce::jlimit (3, p.lengthTicks() - e.tick, e.len);
     p.events = uniq;
+    if (spread) spreadBlocks (p, slices, sr, seed, picks.avoid);
     annotateRepeats (p);
     return p;
 }
@@ -1622,7 +1722,7 @@ static std::vector<int> usedSlices (const Pattern& p)
     return order;
 }
 
-Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed)
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker)
 {
     Pattern out = p;
     const auto used = usedSlices (p);
@@ -1630,11 +1730,12 @@ Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double s
     for (int attempt = 0; attempt < 8; ++attempt)
     {
         Gen g (slices, sr, ((uint64_t) seed << 8) ^ 0x51ED5ull ^ (uint64_t) attempt * 7919u);
+        if (picker >= pickerSpread) g.useSpread (used);   // 1.5: new slices from all over the vocal, away from the ones playing
         const auto pal = g.palette ((int) used.size(), p.words);   // hook first, then weighted picks (no repeats)
         std::map<int, int> map;
         for (size_t i = 0; i < used.size(); ++i)
             map[used[i]] = pal.empty() ? used[i] : pal[i % pal.size()];
-        if (attempt == 0 && g.rng.chance (0.5) && pal.size() > 1) std::swap (map[used[0]], map[used[std::min<size_t> (1, used.size() - 1)]]);   // the hook doesn't always lead
+        if (picker < pickerSpread && attempt == 0 && g.rng.chance (0.5) && pal.size() > 1) std::swap (map[used[0]], map[used[std::min<size_t> (1, used.size() - 1)]]);   // the hook doesn't always lead
         bool differs = false;
         for (auto& [a, b] : map) if (a != b) differs = true;
         if (! differs && attempt < 7) continue;
@@ -1646,9 +1747,10 @@ Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double s
     return out;
 }
 
-Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size)
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker)
 {
-    auto fresh = generatePattern (slices, sr, style, bars, seed, size);
+    Picks pk; pk.version = picker;
+    auto fresh = generatePattern (slices, sr, style, bars, seed, size, pk);
     const auto oldUsed = usedSlices (p), newUsed = usedSlices (fresh);
     if (! oldUsed.empty())
     {
@@ -1714,7 +1816,7 @@ std::vector<Pattern> makeFills (const Pattern& p, const std::vector<Slice>& slic
 }
 
 // ── 1.4: RANDOM ───────────────────────────────────────────────────────────────
-Vary varyChop (const Pattern& p, int k, juce::int64 bar, float amount)
+Vary varyChop (const Pattern& p, int k, juce::int64 bar, float amount, int picker, const std::vector<Slice>* slices)
 {
     Vary v;
     if (amount <= 0.0f || k < 0 || k >= (int) p.events.size() || p.events[(size_t) k].locked) return v;
@@ -1722,7 +1824,22 @@ Vary varyChop (const Pattern& p, int k, juce::int64 bar, float amount)
     Rng r ((uint64_t) p.seed * 2654435761ull ^ (uint64_t) bar * 40503ull ^ (uint64_t) (e.tick + 1) * 977ull);
     const double a = juce::jlimit (0.0, 1.0, (double) amount / 100.0);
     if (r.chance (0.10 * a)) { v.skip = true; return v; }
-    if (r.chance (0.25 * a) && p.events.size() > 1)   // another slice the pattern plays (no allocation: this runs on the audio thread)
+    if (picker >= pickerSpread)
+    {
+        // 1.5: any other slice of the vocal (no allocation: this runs on the audio thread)
+        if (r.chance (0.25 * a) && p.numSlices > 1)
+        {
+            // never a quiet breath or tail: up to 4 tries for a slice at least 30 % as loud as the loudest
+            float mxr = 0.0f;
+            if (slices != nullptr) for (auto& x : *slices) mxr = juce::jmax (mxr, x.rms);
+            for (int tries = 0; tries < 4; ++tries)
+            {
+                const int j0 = r.below (p.numSlices - 1), j = j0 >= e.slice ? j0 + 1 : j0;
+                if (slices == nullptr || j >= (int) slices->size() || (*slices)[(size_t) j].rms >= 0.25f * mxr) { v.slice = j; break; }
+            }
+        }
+    }
+    else if (r.chance (0.25 * a) && p.events.size() > 1)   // 1.4: another slice the pattern plays
         v.slice = p.events[(size_t) r.below ((int) p.events.size())].slice;
     if (e.len >= ticksPerStep && e.roll == rollOff && r.chance (0.12 * a)) v.rollSubs = juce::jlimit (2, 4, e.len / 6);
     if (r.chance (0.08 * a)) v.semis = r.chance (0.5) ? 12 : -12;

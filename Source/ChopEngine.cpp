@@ -48,7 +48,7 @@ void ChopEngine::startVoice (const Snapshot& s, const EngineParams& p, int idx, 
     Event e = pt.events[(size_t) idx];
     if (vary != nullptr)   // RANDOM: this bar's small change
     {
-        if (vary->slice >= 0) e.slice = vary->slice;
+        if (vary->slice >= 0 && vary->slice < (int) s.slices.size()) e.slice = vary->slice;
         e.semis = juce::jlimit (-24, 24, e.semis + vary->semis);
         if (vary->pan != 0) e.pan = juce::jlimit (-100, 100, e.pan + vary->pan);
         if (vary->rollSubs > 1 && e.roll == rollOff) e.roll = roll32;
@@ -237,6 +237,7 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
     nextStartBeat = -1.0;
     if (elapsed > 0)   // catch-up: already this far into the chop
     {
+        v->fadeInLen = juce::jmax (v->fadeInLen, (int) (0.005 * sr));   // 1.5: starts mid-wave, so a 5 ms fade in at any FADE
         v->gateLeft -= elapsed;
         v->pos += (double) elapsed * v->rate * v->dir;
         v->gaterPos = std::fmod ((double) elapsed, juce::jmax (1.0, v->gaterPeriod));
@@ -279,7 +280,7 @@ void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, 
             const int nsub = rt > 0 ? juce::jmax (1, x.len / rt) : 1;
             const double e0 = c * loopBeats + tickToBeats (x.tick, p.swing);
             if (p.fills && inFill (p, e0)) continue;
-            if (p.random > 0.0f && varyChop (s.pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random).skip) continue;
+            if (p.random > 0.0f && varyChop (s.pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random, s.picker, &s.slices).skip) continue;
             for (int sub = 0; sub < nsub; ++sub)
             {
                 const double eb = c * loopBeats + tickToBeats (x.tick + sub * rt, p.swing);
@@ -307,9 +308,15 @@ void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, 
             if (v.active && ! v.releasing && std::abs (v.startBeat - bestStart) < 1.0e-6 && v.sig == sig)
                 return;
     }
+    // 1.5: a jump / edit cuts mid-chop at any point of the wave, so it never fades faster than 5 ms (FADE 0's 3 ms
+    // hand-over clicked on cycle jumps). Straight playback keeps its own edges.
+    const float jumpStep = (float) (1.0 / (0.005 * sr));
     if (chokeOthers)
         for (auto& v : voices)
-            if (v.active && (! v.releasing || v.relStep < v.chokeStep)) { v.releasing = true; v.relStep = v.chokeStep; }
+        {
+            const float st = juce::jmin (v.chokeStep > 0.0f ? v.chokeStep : jumpStep, jumpStep);
+            if (v.active && (! v.releasing || v.relStep > st || v.relStep <= 0.0f)) { v.releasing = true; v.relStep = st; }
+        }
     if (best < 0) return;
     // The chop started on the first sample at / after its beat: count whole samples from there (as if it had played).
     const auto elapsed = (juce::int64) std::floor ((now - bestStart) / bps + 1.0e-6);
@@ -317,8 +324,8 @@ void ChopEngine::catchUp (const Snapshot& s, const EngineParams& p, double now, 
     Event e = ev[(size_t) best];
     if (p.random > 0.0f)
     {
-        const auto vy = varyChop (s.pattern, best, (juce::int64) std::floor ((bestStart - (bestN > 1 ? bestSub * rollTicks (e.roll) / (double) ticksPerBeat : 0.0)) / 4.0 + 1.0e-9), p.random);
-        if (vy.slice >= 0) e.slice = vy.slice;
+        const auto vy = varyChop (s.pattern, best, (juce::int64) std::floor ((bestStart - (bestN > 1 ? bestSub * rollTicks (e.roll) / (double) ticksPerBeat : 0.0)) / 4.0 + 1.0e-9), p.random, s.picker, &s.slices);
+        if (vy.slice >= 0 && vy.slice < (int) s.slices.size()) e.slice = vy.slice;
         e.semis = juce::jlimit (-24, 24, e.semis + vy.semis);
         if (vy.pan != 0) e.pan = juce::jlimit (-100, 100, e.pan + vy.pan);
     }
@@ -501,7 +508,7 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
                     Vary vy; bool varied = false;
                     if (p.random > 0.0f)
                     {
-                        vy = varyChop (snap->pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random);
+                        vy = varyChop (snap->pattern, k, (juce::int64) std::floor (e0 / 4.0 + 1.0e-9), p.random, snap->picker, &snap->slices);
                         varied = true;
                         if (vy.skip) continue;
                     }
