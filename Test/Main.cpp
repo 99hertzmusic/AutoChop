@@ -2092,6 +2092,11 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-20-keys-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "keys", 2); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (3); });
     snap ("ui-12-jersey-club.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::jerseyClub); setParam (p, "move", 50); p.regenerateIfNeeded(); }, nullptr);
+    snap ("ui-23-speed-2x.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "speed", 3.0f); setParam (p, "keepPitch", 0.0f); p.regenerateIfNeeded(); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
+    snap ("ui-24-speed-keep-pitch.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "speed", 2.0f); setParam (p, "keepPitch", 1.0f); p.regenerateIfNeeded(); },
+          [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
+    snap ("ui-25-drop-highlight.png", hz::LicenceInfo::pro, nullptr, false, nullptr, [] (AutoChopAudioProcessorEditor& e) { e.setDropHover (true); });
     snap ("ui-21-keys-slice-names.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "size", ac::sizeSyllable); p.setSliceCount (14); setParam (p, "keys", 1); }, nullptr);
     snap ("ui-22-browser-hover-hint.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::drumAndBass); setParam (p, "bars", 3); p.regenerateIfNeeded(); }, nullptr);
     // 1.5: every tab at the smallest window size (80 %)
@@ -2300,6 +2305,203 @@ static void v15Tests()
     }
 }
 
+// ── 1.6 SPEED + drops ──
+static double zeroCrossHz (const juce::AudioBuffer<float>& b, double sr, int from, int to)
+{
+    int zc = 0; for (int i = from + 1; i < to; ++i) if ((b.getSample (0, i - 1) < 0.0f) != (b.getSample (0, i) < 0.0f)) ++zc;
+    return zc / 2.0 / ((to - from) / sr);
+}
+
+static void v16Tests()
+{
+    std::printf ("\n== 1.6 SPEED ==\n");
+    {
+        const double sr = 48000.0;
+        juce::AudioBuffer<float> sine (1, (int) (sr * 4.0));
+        for (int i = 0; i < sine.getNumSamples(); ++i) sine.setSample (0, i, (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * 220.0 * i / sr)));
+        juce::AudioBuffer<float> up, upKeep, down;
+        ac::changeSpeed (sine, sr, 2.0, false, up);
+        ac::changeSpeed (sine, sr, 2.0, true, upKeep);
+        ac::changeSpeed (sine, sr, 0.5, false, down);
+        const int n = sine.getNumSamples();
+        const double fUp = zeroCrossHz (up, sr, 2000, up.getNumSamples() - 2000), fKeep = zeroCrossHz (upKeep, sr, 2000, upKeep.getNumSamples() - 2000),
+                     fDown = zeroCrossHz (down, sr, 2000, down.getNumSamples() - 2000);
+        check (std::abs (up.getNumSamples() - n / 2) <= 1 && std::abs (fUp - 440.0) < 3.0, "2X tape-style: half the length, an octave up (" + juce::String (fUp, 1) + " Hz)");
+        check (std::abs (upKeep.getNumSamples() - n / 2) <= 2 && std::abs (fKeep - 220.0) < 3.0, "2X KEEP PITCH: half the length, same pitch (" + juce::String (fKeep, 1) + " Hz)");
+        check (std::abs (down.getNumSamples() - n * 2) <= 1 && std::abs (fDown - 110.0) < 2.0, "1/2X tape-style: twice the length, an octave down (" + juce::String (fDown, 1) + " Hz)");
+        // the latency is compensated: a click at 1 s lands at 0.5 s at 2x
+        juce::AudioBuffer<float> imp (1, (int) sr * 2); imp.clear(); imp.setSample (0, (int) sr, 1.0f);
+        juce::AudioBuffer<float> o; ac::changeSpeed (imp, sr, 2.0, false, o);
+        int pk = 0; for (int i = 0; i < o.getNumSamples(); ++i) if (std::abs (o.getSample (0, i)) > std::abs (o.getSample (0, pk))) pk = i;
+        check (std::abs (pk - (int) (sr / 2)) <= 2, "2X keeps the timing: a hit at 1 s lands at 0.5 s (" + juce::String (pk - (int) (sr / 2)) + " samples off)");
+        juce::AudioBuffer<float> o2; ac::changeSpeed (sine, sr, 2.0, false, o2);
+        bool same = o2.getNumSamples() == up.getNumSamples();
+        for (int i = 0; same && i < up.getNumSamples(); ++i) same = o2.getSample (0, i) == up.getSample (0, i);
+        check (same, "SPEED is deterministic (a saved session rebuilds the same audio)");
+    }
+    // Slices follow the faster vocal: shorter syllables, at least as many.
+    {
+        auto mk = [] (int speedIdx, bool keep)
+        {
+            auto p = makeProc(); setParam (*p, "speed", (float) speedIdx); setParam (*p, "keepPitch", keep ? 1.0f : 0.0f); loadVocal (*p, 1, 77); return p;
+        };
+        auto a = mk (1, false), b = mk (3, false), c = mk (3, true), d = mk (0, false);
+        auto avg = [] (ACP& p) { auto s = p.getSnapshot(); double t = 0; for (auto& x : s->slices) t += x.length(); return t / std::max<size_t> ((size_t) 1, s->slices.size()) / s->source->rate; };
+        const int na = (int) a->getSnapshot()->slices.size(), nb = (int) b->getSnapshot()->slices.size(), nc = (int) c->getSnapshot()->slices.size();
+        check (b->getSnapshot()->speed == 2.0f && avg (*b) < avg (*a) * 0.7 && avg (*c) < avg (*a) * 0.7 && nb >= na - 2 && nc >= na - 2,
+               "2X: slices follow the faster vocal (avg " + juce::String (avg (*a) * 1000.0, 0) + " ms -> " + juce::String (avg (*b) * 1000.0, 0) + " ms tape / "
+               + juce::String (avg (*c) * 1000.0, 0) + " ms keep pitch; " + juce::String (na) + " -> " + juce::String (nb) + " / " + juce::String (nc) + " slices)");
+        check (avg (*d) > avg (*a) * 1.4, "1/2X: longer slices (" + juce::String (avg (*d) * 1000.0, 0) + " ms)");
+        check (std::abs (b->getSnapshot()->source->buf.getNumSamples() * 2 - a->getSnapshot()->source->buf.getNumSamples()) <= 2
+               && b->getSnapshot()->original->buf.getNumSamples() == a->getSnapshot()->original->buf.getNumSamples(), "2X: the chopped vocal is half as long; the original is kept");
+    }
+    // In time with the host at 2x and 1/2x (tape + keep pitch), straight + swing.
+    {
+        int bad = 0, total = 0, missing = 0;
+        for (int sp : { 0, 3 })
+            for (bool keep : { false, true })
+                for (int style : { (int) ac::stutterHouse, (int) ac::ukGarage, (int) ac::techHouse })
+                    for (double bpm : { 90.0, 127.5, 174.0 })
+                        for (int sync : { (int) ac::syncOff, (int) ac::syncStretch })
+                        {
+                            auto p = makeProc();
+                            setParam (*p, "speed", (float) sp); setParam (*p, "keepPitch", keep ? 1.0f : 0.0f);
+                            setParam (*p, "style", (float) style); setParam (*p, "bars", 1); setParam (*p, "swing", 58.0f); setParam (*p, "sync", (float) sync);
+                            loadVocal (*p, 1, 77);
+                            if (sync == ac::syncStretch) p->ensureStretched (bpm);
+                            auto s = p->getSnapshot();
+                            std::vector<ac::ChopEngine::Trigger> log; p->engineForTest().log = &log;
+                            const double loopBeats = s->pattern.bars * 4.0, bps = bpm / (60.0 * SR);
+                            runRealtime (*p, bpm, (juce::int64) std::ceil (2.0 * loopBeats / bps), 480);
+                            p->engineForTest().log = nullptr;
+                            missing += (int) (2 * s->pattern.events.size()) - (int) log.size();
+                            for (auto& t : log)
+                            {
+                                const int cycle = (int) std::floor (t.ppq / loopBeats + 1e-9);
+                                const double e = cycle * loopBeats + ac::tickToBeats (s->pattern.events[(size_t) t.event].tick, 58.0f);
+                                if (t.sample != (juce::int64) std::ceil (e * 60.0 / bpm * SR - 1e-6)) ++bad;
+                                ++total;
+                            }
+                        }
+        check (bad == 0 && missing == 0 && total > 0, "1/2X and 2X (tape + keep pitch, STRETCH + OFF): " + juce::String (total) + " chops on the grid at 90-174 BPM (off: "
+                                                       + juce::String (bad) + ", missed: " + juce::String (missing) + ")");
+    }
+    // Changing SPEED while playing: re-slices, and the chops carry on on the grid.
+    {
+        const double bpm = 126.0;
+        auto p = makeProc(); setParam (*p, "style", ac::stutterHouse); setParam (*p, "bars", 1); setParam (*p, "sync", ac::syncOff); loadVocal (*p, 1, 77);
+        PH ph; ph.bpm = bpm; p->setPlayHead (&ph);
+        std::vector<ac::ChopEngine::Trigger> log; p->engineForTest().log = &log;
+        juce::AudioBuffer<float> blk (2, 512);
+        const auto bar = (juce::int64) std::llround (4.0 * 60.0 / bpm * SR);
+        juce::int64 pos = 0; bool changed = false; size_t logAtChange = 0; float after = 0.0f;
+        while (pos < 6 * bar)
+        {
+            if (! changed && pos >= bar + 1000) { setParam (*p, "speed", 3.0f); p->regenerateIfNeeded(); changed = true; logAtChange = log.size(); }
+            juce::AudioBuffer<float> b (blk.getArrayOfWritePointers(), 2, 512); juce::MidiBuffer mb;
+            ph.ppq = (double) pos * bpm / (60.0 * SR);
+            p->processBlock (b, mb);
+            if (changed) after = juce::jmax (after, b.getMagnitude (0, 512));
+            pos += 512;
+        }
+        p->setPlayHead (nullptr); p->engineForTest().log = nullptr;
+        auto s = p->getSnapshot();
+        int bad = 0;
+        for (size_t k = logAtChange; k < log.size(); ++k)
+        {
+            const auto& t = log[k];
+            const double loopBeats = s->pattern.bars * 4.0;
+            const int cycle = (int) std::floor (t.ppq / loopBeats + 1e-9);
+            const double e = cycle * loopBeats + ac::tickToBeats (s->pattern.events[(size_t) t.event].tick, p->apvts.getRawParameterValue ("swing")->load());
+            if (t.sample != (juce::int64) std::ceil (e * 60.0 / bpm * SR - 1e-6)) ++bad;
+        }
+        check (s->speed == 2.0f && log.size() > logAtChange + 8 && bad == 0 && after > 0.01f,
+               "SPEED changed while playing: new slices, keeps playing on the grid (" + juce::String ((int) (log.size() - logAtChange)) + " chops after, off: " + juce::String (bad) + ")");
+        check (p->undo() && p->getSnapshot()->speed == 1.0f, "UNDO brings 1X back") ;
+    }
+    // Render = realtime at 2x tape; sessions keep SPEED; pre-1.6 sessions open at 1x.
+    {
+        const double bpm = 124.0;
+        auto a = makeProc(); setParam (*a, "speed", 3.0f); setParam (*a, "keepPitch", 0.0f); setParam (*a, "style", ac::ukGarage); setParam (*a, "space", 0.0f);
+        loadVocal (*a, 0, 4242);
+        a->ensureStretched (bpm);
+        juce::AudioBuffer<float> r; a->render (r, SR, bpm);   // (render = the second pass, so tails wrap)
+        auto sa0 = a->getSnapshot();
+        const auto cycle1 = (juce::int64) std::ceil (sa0->pattern.bars * 4.0 / (bpm / (60.0 * SR)) - 1e-6);
+        const auto rt = runRealtime (*a, bpm, cycle1 + r.getNumSamples(), 512);
+        float d2 = 0.0f;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < r.getNumSamples(); ++i) d2 = juce::jmax (d2, std::abs (r.getSample (c, i) - rt.getSample (c, (int) cycle1 + i)));
+        check (d2 < 1.0e-6f && r.getMagnitude (0, r.getNumSamples()) > 0.01f, "2X: rendered WAV = what plays (max diff " + juce::String (d2) + ")");
+        const float d = 0.0f;
+        juce::ignoreUnused (d);
+        juce::MemoryBlock st; a->getStateInformation (st);
+        auto b = makeProc(); b->setStateInformation (st.getData(), (int) st.getSize());
+        auto sa = a->getSnapshot(), sb = b->getSnapshot();
+        bool slicesSame = sa->slices.size() == sb->slices.size();
+        for (size_t i = 0; slicesSame && i < sa->slices.size(); ++i) slicesSame = sa->slices[i].start == sb->slices[i].start && sa->slices[i].end == sb->slices[i].end;
+        juce::AudioBuffer<float> ra, rb; a->render (ra, SR, bpm); b->ensureStretched (bpm); b->render (rb, SR, bpm);
+        float dd = ra.getNumSamples() == rb.getNumSamples() ? 0.0f : 1.0f;
+        for (int c = 0; c < 2 && dd == 0.0f; ++c) for (int i = 0; i < ra.getNumSamples(); ++i) dd = juce::jmax (dd, std::abs (ra.getSample (c, i) - rb.getSample (c, i)));
+        check (sb->speed == 2.0f && slicesSame && sa->pattern == sb->pattern && dd == 0.0f && (int) b->apvts.getRawParameterValue ("speed")->load() == 3,
+               "a 2X session reopens identically (slices, pattern, sound; max diff " + juce::String (dd) + ")");
+        // A pre-1.6 session: no speed params, no speed property.
+        auto o = makeProc(); setParam (*o, "speed", 1.0f); loadVocal (*o, 0, 4242);
+        juce::MemoryBlock st2; o->getStateInformation (st2);
+        juce::MemoryInputStream in (st2, false); const int magic = in.readInt(), ver = in.readInt(); const auto xs = in.readInt64();
+        juce::MemoryBlock xb; in.readIntoMemoryBlock (xb, (size_t) xs); const auto as = in.readInt64(); juce::MemoryBlock ab; in.readIntoMemoryBlock (ab, (size_t) as);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (xb.getData(), (int) xb.getSize());
+        for (int i = xml->getNumChildElements(); --i >= 0;)
+        {
+            auto* e = xml->getChildElement (i);
+            if (e->getStringAttribute ("id") == "speed" || e->getStringAttribute ("id") == "keepPitch") xml->removeChildElement (e, true);
+        }
+        if (auto* chop = xml->getChildByName ("Chop")) { chop->removeAttribute ("speed"); chop->removeAttribute ("keepPitch"); }
+        juce::MemoryBlock xb2; juce::AudioProcessor::copyXmlToBinary (*xml, xb2);
+        juce::MemoryBlock old; { juce::MemoryOutputStream w (old, false); w.writeInt (magic); w.writeInt (ver); w.writeInt64 ((juce::int64) xb2.getSize()); w.write (xb2.getData(), xb2.getSize()); w.writeInt64 ((juce::int64) ab.getSize()); w.write (ab.getData(), ab.getSize()); }
+        auto c = makeProc(); setParam (*c, "speed", 3.0f); setParam (*c, "keepPitch", 1.0f);   // even into an instance set to 2X
+        c->setStateInformation (old.getData(), (int) old.getSize());
+        c->regenerateIfNeeded();
+        check (c->getSnapshot()->speed == 1.0f && (int) c->apvts.getRawParameterValue ("speed")->load() == ac::speedNormalIdx
+               && c->apvts.getRawParameterValue ("keepPitch")->load() < 0.5f && c->getSnapshot()->pattern == o->getSnapshot()->pattern
+               && c->getSnapshot()->source == c->getSnapshot()->original, "a session from before 1.6 opens at 1X with its own pattern");
+    }
+    // RECORD (side chain) at 2x: the grab is kept as the original, the chops use it at 2x.
+    {
+        const double rate = 48000.0, bpm = 128.0;
+        const auto vocal = readVocal (0, rate);
+        auto p = scProc (rate, 512);
+        setParam (*p, "bars", 1.0f); setParam (*p, "speed", 3.0f);
+        Host h (*p, bpm, 0.5, 512);
+        p->armGrab();
+        const auto want = (juce::int64) std::llround (2 * 4.0 * 60.0 / bpm * rate);
+        juce::AudioBuffer<float> out (2, (int) (want + 3 * rate));   // (starts on the next bar line)
+        h.run (vocal, want + (juce::int64) (3 * rate), &out);
+        p->serviceGrab();
+        auto s = p->getSnapshot();
+        check (s->hasAudio() && s->speed == 2.0f && s->original->buf.getNumSamples() == (int) want && std::abs (s->source->buf.getNumSamples() * 2 - (int) want) <= 2,
+               "RECORD at 2X: records 2 bars, chops them at 2X");
+    }
+    std::printf ("\n== 1.6 Drop anywhere ==\n");
+    {
+        auto p = makeProc();
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        ed->setVisible (true);
+        auto* ae = dynamic_cast<AutoChopAudioProcessorEditor*> (ed.get());
+        juce::StringArray files { vocalPath (2) };
+        bool anyInterest = true;
+        for (auto ext : { "wav", "aif", "aiff", "caf", "m4a", "mp3", "flac" }) anyInterest = anyInterest && ae->isInterestedInFileDrag ({ "/x/vocal." + juce::String (ext) });
+        check (anyInterest && ! ae->isInterestedInFileDrag ({ "/x/notes.txt" }), "drops: WAV, AIFF, CAF (Logic), M4A, MP3, FLAC");
+        ae->fileDragEnter (files, 900, 650);   // over the EXPORT corner, not the screen
+        const bool lit = ae->dropHoverForTest();
+        ae->filesDropped (files, 900, 650);
+        check (lit && ! ae->dropHoverForTest() && p->getSnapshot()->hasAudio() && p->getSnapshot()->name.startsWith ("move-your-body"),
+               "a vocal dropped anywhere on the window loads, with the whole window lit while dragging");
+        juce::Component* under = ed->getComponentAt (ed->getWidth() - 60, ed->getHeight() - 60);
+        auto* tgt = under; while (tgt != nullptr && dynamic_cast<juce::FileDragAndDropTarget*> (tgt) == nullptr) tgt = tgt->getParentComponent();
+        check (tgt == ed.get(), "every control passes drops on to the window");
+    }
+}
+
 #include "Variety.h"
 
 int main (int argc, char** argv)
@@ -2327,6 +2529,8 @@ int main (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "grid") { gridTests(); return failures == 0 ? 0 : 1; }
+    if (argc > 2 && juce::String (argv[1]) == "speedwavs") { variety::speedWavs (juce::File (juce::String (argv[2]))); return 0; }
+    if (argc > 1 && juce::String (argv[1]) == "v16") { v16Tests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "v15") { v15Tests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "v14") { v14Tests (juce::File::getSpecialLocation (juce::File::tempDirectory)); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "latedbg")
@@ -2408,6 +2612,7 @@ int main (int argc, char** argv)
     swapTests (outDir);
     v14Tests (outDir);
     v15Tests();
+    v16Tests();
     editorFuzz();
     if (! quick) { demos (outDir.getChildFile ("demos")); sizeDemos (outDir.getChildFile ("demos").getChildFile ("05 chop size")); v14Demos (outDir.getChildFile ("demos").getChildFile ("06 new in 1.4")); }
     snapshots (outDir);

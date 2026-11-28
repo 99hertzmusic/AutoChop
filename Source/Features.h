@@ -166,6 +166,12 @@ inline const char* syncName (int s)
     return n[s >= 0 && s < numSync ? s : 0];
 }
 
+// 1.6 SPEED: the vocal is sped up / slowed down before it's sliced (so the slices and patterns follow it).
+// Index = saved parameter value: never reorder. KEEP PITCH off = tape-style (2x = +12 st), on = time-stretched.
+inline constexpr int numSpeeds = 4, speedNormalIdx = 1;
+inline float speedFor (int i) { static const float f[] = { 0.5f, 1.0f, 1.5f, 2.0f }; return f[i >= 0 && i < numSpeeds ? i : speedNormalIdx]; }
+inline const char* speedName (int i) { static const char* n[] = { "1/2X", "1X", "1.5X", "2X" }; return n[i >= 0 && i < numSpeeds ? i : speedNormalIdx]; }
+
 inline constexpr double maxSourceSeconds = 64.0;   // longer files are trimmed (vocal loops are short)
 inline constexpr double minSliceSeconds  = 0.06;   // no slice is ever shorter than this
 inline constexpr int    maxSlices        = 48;

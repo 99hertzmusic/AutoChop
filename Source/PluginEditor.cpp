@@ -1,6 +1,7 @@
 // AutoChop – UI (99Hertz hardware look: brushed panel, knurled dials, lit keys, LED screens)
 #include "PluginEditor.h"
 #include "BinaryData.h"
+#include "PromiseDrop.h"
 #include <cmath>
 
 #if JucePlugin_Build_Standalone
@@ -822,7 +823,13 @@ void ChopDisplay::paint (juce::Graphics& g)
         g.setFont (Fonts::led (26.0f, 0.08f));
         glowText (g, dragHover ? "DROP IT" : "DROP A VOCAL LOOP HERE", in.withTrimmedBottom (24.0f), juce::Justification::centred, Pal::accent);
         g.setFont (Fonts::led (13.0f, 0.1f));
-        glowText (g, "WAV OR AIFF  -  OR SET SIDE CHAIN TO YOUR VOCAL TRACK AND PRESS RECORD", in.withTrimmedTop (60.0f), juce::Justification::centred, Pal::accent.withAlpha (0.6f));
+        {   // 1.6: Sam's line
+            const juce::String hint = "DROP A VOCAL HERE: FROM FINDER, YOUR DAW'S BROWSER OR A CLIP, OR USE RECORD / SIDE CHAIN TO GRAB IT FROM A TRACK";
+            float hf = 13.0f;
+            while (hf > 9.5f && textWidth (Fonts::led (hf, 0.1f), hint) > in.getWidth() - 20.0f) hf -= 0.5f;
+            g.setFont (Fonts::led (hf, 0.1f));
+            glowText (g, hint, in.withTrimmedTop (60.0f), juce::Justification::centred, Pal::accent.withAlpha (0.6f));
+        }
         return;
     }
 
@@ -843,7 +850,8 @@ void ChopDisplay::paint (juce::Graphics& g)
     pill (g, minusR, "-", hover.zone == pillMinus);
     pill (g, plusR, "+", hover.zone == pillPlus);
     g.setFont (Fonts::led (12.0f, 0.12f));
-    const juce::String left = juce::String ("   ") + ac::styleName (pat.style) + "   " + juce::String (pat.bars) + (pat.bars == 1 ? " BAR" : " BARS")
+    const juce::String speedTag = s->speed != 1.0f ? juce::String ("   SPEED ") + (s->speed == 0.5f ? "1/2" : juce::String (s->speed)) + "X" : juce::String();
+    const juce::String left = juce::String ("   ") + ac::styleName (pat.style) + speedTag + "   " + juce::String (pat.bars) + (pat.bars == 1 ? " BAR" : " BARS")
                               + (pat.edited ? "   EDITED" : "   #" + juce::String (pat.seed % 10000).paddedLeft ('0', 4));
     glowText (g, left, head.withLeft (plusR.getRight() + 2.0f), juce::Justification::centredLeft, Pal::accent.withAlpha (0.7f));
     const float leftEnd = plusR.getRight() + 2.0f + textWidth (Fonts::led (12.0f, 0.12f), left);
@@ -1547,7 +1555,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("mix", "MIX");
     addKnob ("move", "MOVE").slider.setTooltip ("Stutter movement: pans and fades the repeats (shape above)");
     // ── 1.4 tabs: PITCH / VARY / KEYS ──
-    for (auto* name : { "SOUND", "PITCH", "VARY", "KEYS" })
+    for (auto* name : { "SOUND", "PITCH+SPEED", "VARY", "KEYS" })
     {
         auto* b = tabButtons.add (new juce::TextButton (name));
         b->getProperties().set ("pill", true);
@@ -1558,12 +1566,18 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("pitch", "PITCH", tabPitch).slider.setTooltip ("Pitch in whole semitones");
     addKnob ("formant", "FORMANT", tabPitch).slider.setTooltip ("Moves the voice's character up or down without changing the note");
     addKnob ("random", "RANDOM", tabVary).slider.setTooltip ("Changes a few chops a little each bar (the same way for the same bar)");
-    for (auto* b : { &chipmunkKey, &fillsKey, &chokeKey }) { b->setClickingTogglesState (false); addChildComponent (b); }
+    for (auto* b : { &chipmunkKey, &fillsKey, &chokeKey, &keepPitchKey }) { b->setClickingTogglesState (false); addChildComponent (b); }
+    keepPitchKey.setTooltip ("On: faster words at the same pitch (time-stretched). Off: tape-style, 2X = an octave up");
+    speedKeys = std::make_unique<SegmentControl> (P (p, "speed"), juce::StringArray { "1/2X", "1X", "1.5X", "2X" });
+    speedKeys->gap = 4;
+    speedKeys->onBeforePick = [this] { proc.pushUndoNow(); };
+    speedKeys->onPick = [this] (int) { closeChop(); proc.regenerateIfNeeded(); };
+    addChildComponent (*speedKeys);
     // (no ButtonAttachment: it re-fires onClick when the parameter changes, which looped. The timer shows the state.)
     chipmunkKey.setTooltip ("On: the voice goes up with the pitch (the garage chipmunk). Off: same voice, new note");
     fillsKey.setTooltip ("A fill in the last bar (or half-bar) of every 4 or 8 bars");
     chokeKey.setTooltip ("On: a new key cuts the last one. Off: keys ring together");
-    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" } })
+    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" }, { &keepPitchKey, "keepPitch" } })
         b->onClick = [this, id = juce::String (id)]
         {
             proc.pushUndoNow();   // (UNDO first, then flip the switch)
@@ -1598,7 +1612,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     startTimerHz (30);
 }
 
-AutoChopAudioProcessorEditor::~AutoChopAudioProcessorEditor() { setLookAndFeel (nullptr); }
+AutoChopAudioProcessorEditor::~AutoChopAudioProcessorEditor() { promisedrop::detach (*this); setLookAndFeel (nullptr); }
 
 AutoChopAudioProcessorEditor::Knob& AutoChopAudioProcessorEditor::addKnob (const juce::String& id, const juce::String& label, int tabIndex)
 {
@@ -1669,9 +1683,12 @@ void AutoChopAudioProcessorEditor::resized()
     for (auto* k : knobs) if (k->tab == tabSound) k->slider.setBounds (x0 + cell * i++ + (cell - D) / 2, cy - D / 2, D, D);
     // PITCH: PITCH + FORMANT dials, CHIPMUNK, and TEMPO SYNC (moved here from the main view: set it once)
     { int j = 0; for (auto* k : knobs) if (k->tab == tabPitch) k->slider.setBounds (x0 + 110 * j++ + (110 - D) / 2, cy - D / 2, D, D); }
-    chipmunkKey.setBounds (x0 + 236, 540, 130, 48);
+    chipmunkKey.setBounds (x0 + 232, 540, 124, 48);
+    // 1.6 SPEED + KEEP PITCH on the first row, TEMPO SYNC on the second
+    speedKeys->setBounds (x0 + 384, 522, 236, 42);
+    keepPitchKey.setBounds (x0 + 632, 522, 128, 42);
     syncKeys.gap = 6;
-    syncKeys.setBounds (x0 + 410, 540, 330, 48);
+    syncKeys.setBounds (x0 + 384, 590, 376, 42);
     // VARY: FILLS on + type on the first row, how often + how long on the second, RANDOM on the right
     fillsKey.setBounds (x0, 522, 84, 42);
     fillTypeKeys->setBounds (x0 + 100, 522, 380, 42);
@@ -1811,6 +1828,8 @@ void AutoChopAudioProcessorEditor::showTab (int t)
     moveShapeButton.setVisible (! panelOpen && tab == tabSound);
     chipmunkKey.setVisible (! panelOpen && tab == tabPitch);
     syncKeys.setVisible (! panelOpen && tab == tabPitch);
+    speedKeys->setVisible (! panelOpen && tab == tabPitch);
+    keepPitchKey.setVisible (! panelOpen && tab == tabPitch);
     sliceWavsButton.setVisible (! panelOpen && tab == tabKeys);
     for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
     for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
@@ -1881,7 +1900,7 @@ void AutoChopAudioProcessorEditor::browse()
     auto s = proc.getSnapshot();
     const juce::File start = s->path.isNotEmpty() ? juce::File (s->path).getParentDirectory()
                                                   : juce::File::getSpecialLocation (juce::File::userMusicDirectory);
-    chooser = std::make_unique<juce::FileChooser> ("Load a vocal loop", start, "*.wav;*.aif;*.aiff;*.flac;*.mp3");
+    chooser = std::make_unique<juce::FileChooser> ("Load a vocal loop", start, "*.wav;*.aif;*.aiff;*.aifc;*.caf;*.flac;*.mp3;*.m4a;*.ogg");
     juce::Component::SafePointer<AutoChopAudioProcessorEditor> safe (this);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [safe] (const juce::FileChooser& fc)
@@ -1909,15 +1928,41 @@ void AutoChopAudioProcessorEditor::saveWav()
 bool AutoChopAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
     for (auto& f : files)
-        if (juce::File (f).hasFileExtension ("wav;aif;aiff;flac;mp3")) return true;
+        if (juce::File (f).hasFileExtension ("wav;aif;aiff;aifc;caf;flac;mp3;m4a;ogg")) return true;
     return false;
+}
+
+void AutoChopAudioProcessorEditor::setDropHover (bool on)
+{
+    if (dropHover == on) return;
+    dropHover = on;   // (the whole-window overlay replaces the screen's own drop look)
+    repaint();
+}
+
+void AutoChopAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
+{
+    if (! dropHover) return;
+    g.addTransform (juce::AffineTransform::scale (scale));
+    auto r = juce::Rectangle<float> (0, 0, (float) W, (float) H);
+    g.setColour (juce::Colours::black.withAlpha (0.7f));
+    g.fillRoundedRectangle (r, 10.0f);
+    g.setColour (Pal::accent);
+    g.drawRoundedRectangle (r.reduced (6.0f), 10.0f, 3.0f);
+    auto card = r.withSizeKeepingCentre (460.0f, 130.0f);
+    drawScreen (g, card);
+    g.setColour (Pal::accent.withAlpha (0.8f));
+    g.drawRoundedRectangle (card, 5.0f, 1.5f);
+    g.setFont (Fonts::led (34.0f, 0.1f));
+    glowText (g, "DROP TO CHOP", card.withTrimmedBottom (40.0f), juce::Justification::centred, Pal::accent);
+    g.setFont (Fonts::led (13.0f, 0.1f));
+    glowText (g, "ANYWHERE ON AUTOCHOP", card.withTrimmedTop (60.0f), juce::Justification::centred, Pal::accent.withAlpha (0.7f));
 }
 
 void AutoChopAudioProcessorEditor::filesDropped (const juce::StringArray& files, int, int)
 {
-    display.dragHover = false;
+    setDropHover (false);
     for (auto& f : files)
-        if (juce::File (f).hasFileExtension ("wav;aif;aiff;flac;mp3")) { loadFile (juce::File (f)); break; }
+        if (juce::File (f).hasFileExtension ("wav;aif;aiff;aifc;caf;flac;mp3;m4a;ogg")) { loadFile (juce::File (f)); break; }
     display.repaint();
 }
 
@@ -1954,6 +1999,15 @@ static juce::String fmtBpm (double b)
 
 void AutoChopAudioProcessorEditor::timerCallback()
 {
+    {   // 1.6: Logic region drags (file promises); cheap when the window hasn't changed
+        promisedrop::Handlers h;
+        juce::Component::SafePointer<AutoChopAudioProcessorEditor> safe (this);
+        h.onHover = [safe] (bool on) { if (safe != nullptr) safe->setDropHover (on); };
+        h.onReceiving = [safe] { if (safe != nullptr) safe->flash ("GETTING THE REGION FROM YOUR DAW..."); };
+        h.onFile = [safe] (const juce::File& f) { if (safe != nullptr) safe->loadFile (f); };
+        h.onError = [safe] (const juce::String& e) { if (safe != nullptr) safe->flash (e.toUpperCase(), true); };
+        promisedrop::attach (*this, std::move (h));
+    }
     proc.collectGarbage();
     proc.regenerateIfNeeded();
     if (const int v = proc.licenceVersion.load(); v != seenLicenceVersion)
@@ -1994,7 +2048,7 @@ void AutoChopAudioProcessorEditor::timerCallback()
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
     if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaintDesign (sizeFollow.getBounds().expanded (24)); }
-    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" } })
+    for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" }, { &keepPitchKey, "keepPitch" } })
     {
         const bool on = proc.apvts.getRawParameterValue (id)->load() > 0.5f;
         if (b->getToggleState() != on) b->setToggleState (on, juce::dontSendNotification);
@@ -2105,8 +2159,15 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
         auto cap = [&] (juce::Component& c, const juce::String& t) { g.drawFittedText (t, c.getX() - 4, c.getBottom() + 4, c.getWidth() + 8, 14, juce::Justification::centred, 1, 0.8f); };
         if (tab == tabPitch)
         {
+            const int si = (int) proc.apvts.getRawParameterValue ("speed")->load();
+            const bool keep = proc.apvts.getRawParameterValue ("keepPitch")->load() > 0.5f;
+            const float sp = ac::speedFor (si);
+            const int st = juce::roundToInt (12.0f * std::log2 (sp));
             cap (chipmunkKey, "VOICE FOLLOWS PITCH"); cap (syncKeys, "TEMPO SYNC");
-            help ("CHIPMUNK ON = THE GARAGE PITCH-UP. OFF = SAME VOICE, NEW NOTE. FORMANT = BIGGER OR SMALLER VOICE.");
+            cap (*speedKeys, sp == 1.0f ? juce::String ("SPEED OF THE VOCAL")
+                                        : "SPEED " + juce::String (ac::speedName (si)) + (keep ? " (SAME PITCH)" : " (" + juce::String (st > 0 ? "+" : "") + juce::String (st) + " ST)"));
+            cap (keepPitchKey, "OFF = TAPE STYLE");
+            help ("SPEED CHOPS A FASTER OR SLOWER VOCAL. CHIPMUNK ON = THE PITCH-UP SOUND. OFF = SAME VOICE, NEW NOTE.");
         }
         if (tab == tabVary)
         {

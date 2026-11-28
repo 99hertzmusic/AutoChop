@@ -190,8 +190,11 @@ public:
     bool keyPressed (const juce::KeyPress&) override;   // Cmd-Z / Shift-Cmd-Z while AutoChop's window has focus
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
-    void fileDragEnter (const juce::StringArray&, int, int) override { display.dragHover = true; display.repaint(); }
-    void fileDragExit (const juce::StringArray&) override { display.dragHover = false; display.repaint(); }
+    void fileDragEnter (const juce::StringArray&, int, int) override { setDropHover (true); }
+    void fileDragExit (const juce::StringArray&) override { setDropHover (false); }
+    void paintOverChildren (juce::Graphics&) override;   // 1.6: the whole window lights up while you drag a vocal over it
+    void setDropHover (bool on);
+    bool dropHoverForTest() const { return dropHover; }
     void filesDropped (const juce::StringArray& files, int, int) override;
 
     void flash (const juce::String& text, bool error = false);
@@ -215,7 +218,8 @@ private:
     void showTab (int t);
     int tab = tabSound;
     juce::OwnedArray<juce::TextButton> tabButtons;
-    juce::TextButton chipmunkKey { "CHIPMUNK" }, fillsKey { "FILLS" }, chokeKey { "CHOKE" }, sliceWavsButton { "SLICES" };
+    juce::TextButton chipmunkKey { "CHIPMUNK" }, fillsKey { "FILLS" }, chokeKey { "CHOKE" }, sliceWavsButton { "SLICES" }, keepPitchKey { "KEEP PITCH" };
+    std::unique_ptr<SegmentControl> speedKeys;   // 1.6
     std::unique_ptr<SegmentControl> fillTypeKeys, fillEveryKeys, fillLenKeys, keysModeKeys, keyPlayKeys;
     void exportSliceWavs();
     Knob* knob (const juce::String& id);
@@ -248,6 +252,7 @@ private:
     juce::OwnedArray<Knob> knobs;
     std::unique_ptr<juce::FileChooser> chooser;
 
+    bool dropHover = false;
     float scale = 1.0f;                              // window size / design size (1.5: resizable)
     void repaintDesign (juce::Rectangle<int> designArea);
     juce::Image background;

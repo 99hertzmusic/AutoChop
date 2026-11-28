@@ -170,9 +170,16 @@ private:
     std::atomic<float>* pFormant = nullptr; std::atomic<float>* pChipmunk = nullptr; std::atomic<float>* pFills = nullptr;
     std::atomic<float>* pFillType = nullptr; std::atomic<float>* pFillEvery = nullptr; std::atomic<float>* pFillLen = nullptr;
     std::atomic<float>* pRandom = nullptr; std::atomic<float>* pKeys = nullptr; std::atomic<float>* pKeyPlay = nullptr; std::atomic<float>* pKeyChoke = nullptr;
+    std::atomic<float>* pSpeed = nullptr; std::atomic<float>* pKeepPitch = nullptr;   // 1.6
     struct KeyEvent { int at, note; float velocity; bool on; };
     std::array<KeyEvent, 128> keyEvents {};
     int sizeParam() const { return juce::jlimit (0, ac::numSizes - 1, (int) pSize->load()); }
+    float speedParam() const { return ac::speedFor ((int) pSpeed->load()); }
+    bool keepPitchParam() const { return pKeepPitch->load() > 0.5f; }
+    // 1.6: the source at the current SPEED (shares `original` at 1x).
+    static ac::AudioData::Ptr makeSpeedSource (const ac::AudioData::Ptr& original, float speed, bool keepPitch);
+    static std::vector<ac::Slice> speedSlices (const ac::AudioData& original, const ac::AudioData& played, double loopBpm, float speed, int size, int count);
+    static std::vector<ac::Slice> speedSlices (const ac::Snapshot& s, int size, int count);
 
     // UNDO / REDO history (message thread, under editLock): the whole snapshot (audio is shared, not copied)
     // plus every parameter, so knob, key and style changes undo too. 100 steps.

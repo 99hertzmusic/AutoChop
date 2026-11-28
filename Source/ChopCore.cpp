@@ -443,6 +443,44 @@ void stretch (const juce::AudioBuffer<float>& in, double sr, double factor, juce
 }
 
 // ── Swing ───────────────────────────────────────────────────────────────────────
+void changeSpeed (const juce::AudioBuffer<float>& in, double sr, double speed, bool keepPitch, juce::AudioBuffer<float>& out)
+{
+    const int n = in.getNumSamples(), ch = in.getNumChannels();
+    if (std::abs (speed - 1.0) < 1.0e-6 || n < 2) { out.makeCopyOf (in); return; }
+    if (keepPitch) { stretch (in, sr, 1.0 / speed, out); return; }
+    juce::AudioBuffer<float> src;
+    src.makeCopyOf (in);
+    if (speed > 1.0)   // anti-alias: zero-phase 4th-order low-pass (forward + backward) below the new Nyquist
+    {
+        const double fc = juce::jmin (0.45 * sr / speed, 0.45 * sr);
+        for (int c = 0; c < ch; ++c)
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                float* x = src.getWritePointer (c);
+                if (pass == 1) std::reverse (x, x + n);
+                for (double q : { 0.5412, 1.3066 })
+                {
+                    juce::IIRFilter f; f.setCoefficients (juce::IIRCoefficients::makeLowPass (sr, fc, q));
+                    f.processSamples (x, n);
+                }
+                if (pass == 1) std::reverse (x, x + n);
+            }
+    }
+    const int outN = juce::jmax (1, (int) std::lround (n / speed));
+    out.setSize (ch, outN, false, true, false);
+    for (int c = 0; c < ch; ++c)
+    {
+        // The interpolator delays by getBaseLatency() input samples: make that many extra outputs and drop them.
+        const double lat = (double) juce::WindowedSincInterpolator::getBaseLatency();
+        const int skip = (int) std::lround (lat / speed), total = outN + skip;
+        std::vector<float> padded ((size_t) n + 512, 0.0f), tmp ((size_t) total, 0.0f);   // room for the look-ahead
+        std::copy (src.getReadPointer (c), src.getReadPointer (c) + n, padded.begin());
+        juce::WindowedSincInterpolator interp;
+        interp.process (speed, padded.data(), tmp.data(), total, (int) padded.size(), 0);
+        std::copy (tmp.begin() + skip, tmp.begin() + skip + outN, out.getWritePointer (c));
+    }
+}
+
 double tickToBeats (double tick, float swingPercent)
 {
     const double s = juce::jlimit (0.5, 0.75, (double) swingPercent / 100.0);

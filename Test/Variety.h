@@ -211,3 +211,36 @@ static void clickScan (int style, float fade)
     std::printf ("%s FADE %.0f: %d of 40 seeds click\n", ac::styleName (style), fade, bad);
 }
 }
+
+namespace variety
+{
+// 1.6: the same vocal + style + seed at 1x, 2x (tape) and 2x KEEP PITCH (and 1/2x): 2 bars, played twice.
+static void speedWavs (const juce::File& dir)
+{
+    struct C { int v, style, size; const char* name; };
+    const C cases[] = { { 0, ac::stutterHouse, ac::sizeSyllable, "stutter-house_take-me-higher" },
+                        { 1, ac::ukGarage, ac::sizeWord, "uk-garage_feel-the-music" } };
+    struct S { int idx; bool keep; const char* tag; };
+    const S speeds[] = { { 1, false, "1 - 1x (as before)" }, { 3, false, "2 - 2x KEEP PITCH off (sped up, +12)" },
+                         { 3, true, "3 - 2x KEEP PITCH on (same pitch)" }, { 0, false, "4 - half speed KEEP PITCH off" } };
+    const double bpm = 128.0;
+    for (auto& c : cases)
+        for (auto& sp : speeds)
+        {
+            auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
+            setParam (*p, "size", (float) c.size); setParam (*p, "bars", 1); setParam (*p, "style", (float) c.style);
+            setParam (*p, "swing", ac::styleSwing (c.style)); setParam (*p, "space", ac::styleSpace (c.style)); setParam (*p, "move", ac::styleMove (c.style));
+            setParam (*p, "fade", 60.0f);
+            setParam (*p, "speed", (float) sp.idx); setParam (*p, "keepPitch", sp.keep ? 1.0f : 0.0f);
+            loadVocal (*p, c.v, 4242u);
+            p->regenerateIfNeeded();
+            p->ensureStretched (bpm);
+            juce::AudioBuffer<float> r;
+            if (! p->render (r, 44100.0, bpm)) continue;
+            juce::AudioBuffer<float> two (2, r.getNumSamples() * 2);
+            for (int ch = 0; ch < 2; ++ch) { two.copyFrom (ch, 0, r, ch, 0, r.getNumSamples()); two.copyFrom (ch, r.getNumSamples(), r, ch, 0, r.getNumSamples()); }
+            writeWav (dir.getChildFile (juce::String (c.name) + " " + sp.tag + ".wav"), two, 44100.0);
+            std::printf ("  %s %s: %d slices, %.1f s\n", c.name, sp.tag, (int) p->getSnapshot()->slices.size(), two.getNumSamples() / 44100.0);
+        }
+}
+}

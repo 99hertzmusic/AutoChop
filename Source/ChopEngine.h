@@ -19,7 +19,11 @@ struct AudioData : juce::ReferenceCountedObject
 struct Snapshot : juce::ReferenceCountedObject
 {
     using Ptr = juce::ReferenceCountedObjectPtr<Snapshot>;
-    AudioData::Ptr source;              // the loaded loop (quantised to 24-bit so sessions restore bit-exact)
+    AudioData::Ptr source;              // the loop the chops play: `original` at SPEED (the same object at 1x)
+    AudioData::Ptr original;            // 1.6: the loaded loop (quantised to 24-bit so sessions restore bit-exact; what's saved)
+    float speed = 1.0f;                 // 1.6 SPEED the source was made at
+    bool keepPitch = false;             //   ... and whether it kept its pitch (time-stretch) or went up/down like tape
+    double contentBpm() const { return loopBpm * speed; }   // the tempo of what's in `source` (the slicer's beat)
     AudioData::Ptr stretched;           // source time-stretched to `stretchedBpm` (STRETCH mode), may be null
     double stretchedBpm = 0.0;
     std::vector<Slice> slices;
@@ -56,6 +60,7 @@ struct EngineParams
     bool chipmunk = true;   // formants follow the pitch (the classic pitched-up garage sound); off = natural voice
     bool fills = false; int fillType = fillAuto, fillEvery = 4; bool fillHalf = true;
     float random = 0.0f;    // % RANDOM
+    float speedSemis = 0.0f;   // 1.6: pitch the tape-style SPEED added to the vocal (2x = +12); CHIPMUNK off keeps the voice
     bool keyHold = false, keyChoke = true;
 };
 
@@ -70,7 +75,7 @@ public:
     void noteOn (const Snapshot* snap, const EngineParams& p, int slice, float velocity, int note, double bpm);
     void noteOff (int note);
     // Which formant shift a chop at this total pitch needs (0 = none), shared with the background renderer.
-    static float formantShiftFor (const EngineParams& p, double totalSemis) { return p.chipmunk ? p.formant : p.formant - (float) totalSemis; }
+    static float formantShiftFor (const EngineParams& p, double totalSemis) { return p.chipmunk ? p.formant : p.formant - (float) totalSemis - p.speedSemis; }
     static int formantKey (double totalSemis) { return (int) std::lround (totalSemis * 4.0); }
     // Adds into nothing: writes n samples to L / R.
     void process (const Snapshot* snap, const EngineParams& p, float* L, float* R, int n,

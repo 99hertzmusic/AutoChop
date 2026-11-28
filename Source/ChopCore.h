@@ -62,6 +62,11 @@ int    loopBeatsFor (int numSamples, double sr, double bpm);              // who
 // ── Time-stretch (WSOLA, keeps pitch). factor = output length / input length. ──
 void stretch (const juce::AudioBuffer<float>& in, double sr, double factor, juce::AudioBuffer<float>& out);
 
+// 1.6 SPEED: plays the vocal `speed` times as fast. keepPitch = time-stretch (same pitch); otherwise tape-style
+// (resampled: 2x is an octave up, with an anti-alias low-pass when speeding up). Deterministic, so a saved
+// session rebuilds exactly the same audio. speed 1 copies.
+void changeSpeed (const juce::AudioBuffer<float>& in, double sr, double speed, bool keepPitch, juce::AudioBuffer<float>& out);
+
 // ── Patterns ───────────────────────────────────────────────────────────────────
 inline constexpr int ticksPerBeat = 48, ticksPerStep = 12, ticksPerBar = 192;
 

@@ -46,6 +46,7 @@ AutoChopAudioProcessor::AutoChopAudioProcessor()
     pFillEvery = apvts.getRawParameterValue ("fillEvery"); pFillLen = apvts.getRawParameterValue ("fillLen");
     pRandom = apvts.getRawParameterValue ("random"); pKeys = apvts.getRawParameterValue ("keys");
     pKeyPlay = apvts.getRawParameterValue ("keyPlay"); pKeyChoke = apvts.getRawParameterValue ("keyChoke");
+    pSpeed = apvts.getRawParameterValue ("speed"); pKeepPitch = apvts.getRawParameterValue ("keepPitch");
     apvts.addParameterListener ("size", this);
     apvts.addParameterListener ("style", this);
     apvts.addParameterListener ("bars", this);
@@ -116,6 +117,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     l.add (std::make_unique<AudioParameterChoice> (id4 ("keyPlay"), "Key Play", StringArray { "One-Shot", "Hold" }, 0));
     l.add (std::make_unique<AudioParameterBool> (id4 ("keyChoke"), "Key Choke", true));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "size", 3 }, "Chop Size", StringArray { "Syllable", "Word", "Phrase" }, ac::sizeWord));
+    // 1.6 (appended): SPEED of the vocal before it's chopped. Sessions from before 1.6 have neither, so they open at 1x.
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "speed", 6 }, "Speed", StringArray { "1/2x", "1x", "1.5x", "2x" }, ac::speedNormalIdx));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "keepPitch", 6 }, "Keep Pitch", false));
     return l;
 }
 
@@ -147,6 +151,10 @@ ac::EngineParams AutoChopAudioProcessor::readParams() const
     p.fillEvery = (int) pFillEvery->load() == 1 ? 8 : 4; p.fillHalf = (int) pFillLen->load() == 0;
     p.random = pRandom->load();
     p.keyHold = (int) pKeyPlay->load() == 1; p.keyChoke = pKeyChoke->load() > 0.5f;
+    {
+        const float sp = speedParam();
+        p.speedSemis = keepPitchParam() || sp == 1.0f ? 0.0f : 12.0f * std::log2 (sp);
+    }
     return p;
 }
 
@@ -387,6 +395,7 @@ void AutoChopAudioProcessor::publish (ac::Snapshot::Ptr s)
         const juce::ScopedLock gl (garbageLock);
         garbage.add (s);
         if (s->source != nullptr) dataGarbage.addIfNotAlreadyThere (s->source);
+        if (s->original != nullptr) dataGarbage.addIfNotAlreadyThere (s->original);
         if (s->stretched != nullptr) dataGarbage.addIfNotAlreadyThere (s->stretched);
         for (auto& v : s->variants) if (v.data != nullptr) dataGarbage.addIfNotAlreadyThere (v.data);
     }
@@ -449,16 +458,21 @@ bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, doub
     if (bpm <= 0.0) bpm = ac::estimateLoopBpm (src->buf, rate);
     if (bpm <= 0.0) bpm = 120.0;
     const int size = sizeParam();
-    auto slices = ac::sliceAudioSized (src->buf, rate, bpm, size);
+    // 1.6 SPEED: chop the sped-up (or slowed) vocal; the slicer's beat follows it.
+    const float spd = speedParam(); const bool kp = keepPitchParam();
+    auto played = makeSpeedSource (src, spd, kp);
+    auto slices = speedSlices (*src, *played, bpm, spd, size, -1);
     if (slices.empty()) return false;
 
     const juce::ScopedLock el (editLock);
     auto before = getSnapshot();
     ac::Snapshot::Ptr s (new ac::Snapshot());
-    s->source = src;
+    s->original = src;
+    s->source = played;
+    s->speed = spd; s->keepPitch = kp;
     s->slices = std::move (slices);
     s->detectedBpm = s->loopBpm = bpm;
-    s->loopBeats = ac::loopBeatsFor (len, rate, bpm);
+    s->loopBeats = ac::loopBeatsFor (played->buf.getNumSamples(), rate, bpm);
     s->norm = juce::jlimit (0.25f, 8.0f, 0.56f / peak);   // loudest peak at -5 dBFS: headroom for SPACE
     s->name = name; s->path = path;
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
@@ -468,6 +482,42 @@ bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, doub
     if (before != nullptr) pushUndo (*before);   // a new file / RECORD: UNDO brings back what was there (or nothing)
     publish (s);
     return true;
+}
+
+// 1.6: slices for the sped-up vocal. The syllables / words are found on the ORIGINAL (so detection is the same
+// at every SPEED) and mapped onto the faster / slower audio: the same syllables, shorter or longer. At 1x this is
+// exactly the old slicer on the loop. count >= 0 = SLICES -/+ (exactly that many).
+std::vector<ac::Slice> AutoChopAudioProcessor::speedSlices (const ac::AudioData& original, const ac::AudioData& played, double loopBpm, float speed, int size, int count)
+{
+    auto sl = count >= 0 ? ac::resliceTo (original.buf, original.rate, loopBpm, count) : ac::sliceAudioSized (original.buf, original.rate, loopBpm, size);
+    if (std::abs (speed - 1.0f) < 1.0e-4f || &original == &played) return sl;
+    const int n = played.buf.getNumSamples();
+    std::vector<ac::Slice> out;
+    for (auto x : sl)
+    {
+        x.start = juce::jlimit (0, n - 1, (int) std::lround (x.start / speed));
+        x.end = juce::jlimit (x.start + 1, n, (int) std::lround (x.end / speed));
+        if (! out.empty() && x.start < out.back().end) x.start = out.back().end;
+        if (x.end - x.start < 32) continue;
+        ac::measureSlice (played.buf, x);
+        out.push_back (x);
+    }
+    return out;
+}
+
+std::vector<ac::Slice> AutoChopAudioProcessor::speedSlices (const ac::Snapshot& s, int size, int count)
+{
+    const auto& orig = s.original != nullptr ? *s.original : *s.source;
+    return speedSlices (orig, *s.source, s.loopBpm, s.speed, size, count);
+}
+
+ac::AudioData::Ptr AutoChopAudioProcessor::makeSpeedSource (const ac::AudioData::Ptr& original, float speed, bool keepPitch)
+{
+    if (original == nullptr || std::abs (speed - 1.0f) < 1.0e-4f) return original;
+    ac::AudioData::Ptr d (new ac::AudioData());
+    d->rate = original->rate;
+    ac::changeSpeed (original->buf, original->rate, speed, keepPitch, d->buf);
+    return d;
 }
 
 void AutoChopAudioProcessor::chop() { chopWithSeed ((uint32_t) juce::Random::getSystemRandom().nextInt()); }
@@ -629,7 +679,7 @@ bool AutoChopAudioProcessor::applyRhythm (const juce::var& j, juce::String& erro
     auto s = copyCurrent();
     if (s->sliceSize != size)
     {
-        auto sl = ac::sliceAudioSized (s->source->buf, s->source->rate, s->loopBpm, size);
+        auto sl = speedSlices (*s, size, -1);
         if (! sl.empty()) { s->slices = std::move (sl); s->sliceSize = size; }
     }
     // Same rhythm on this vocal: the saved hook -> this vocal's hook, every other slice by its place in the vocal.
@@ -661,11 +711,33 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
     const int style = juce::jlimit (0, ac::numStyles - 1, (int) pStyle->load());
     const int bars = ac::barsFor ((int) pBars->load());
     const int size = sizeParam();
+    // 1.6 SPEED changed: rebuild the sped-up vocal from the original, re-slice it and re-roll (same seed), like a
+    // CHOP SIZE change. The engine's catch-up keeps it in time; UNDO (saved by the panel) brings the old one back.
+    {
+        const float spd = speedParam(); const bool kp = keepPitchParam();
+        const bool same = std::abs (c->speed - spd) < 1.0e-4f && (spd == 1.0f || c->keepPitch == kp);
+        if (! same && c->original != nullptr)
+        {
+            auto s = copyCurrent();
+            s->speed = spd; s->keepPitch = kp;
+            s->source = makeSpeedSource (s->original, spd, kp);
+            s->stretched = nullptr; s->stretchedBpm = 0.0; s->variants.clear();   // made from the old source
+            auto sl = speedSlices (*s, size, -1);
+            if (sl.empty()) return;
+            s->slices = std::move (sl);
+            s->sliceSize = size;
+            s->loopBeats = ac::loopBeatsFor (s->source->buf.getNumSamples(), s->source->rate, s->loopBpm);
+            s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, size, picks());
+            s->picker = pickerForNew.load();
+            publish (s);
+            return;
+        }
+    }
     if (c->sliceSize != size)
     {
         // CHOP SIZE changed: new slices at that size + a new pattern (UNDO brings the old ones back).
         auto s = copyCurrent();
-        auto sl = ac::sliceAudioSized (s->source->buf, s->source->rate, s->loopBpm, size);
+        auto sl = speedSlices (*s, size, -1);
         if (sl.empty()) return;   // (the panel saved an UNDO step before it changed CHOP SIZE)
         s->slices = std::move (sl);
         s->sliceSize = size;
@@ -772,7 +844,7 @@ bool AutoChopAudioProcessor::setSliceCount (int n)
 {
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        auto sl = ac::resliceTo (s.source->buf, s.source->rate, s.loopBpm, n);
+        auto sl = speedSlices (s, s.sliceSize, n);
         if (sl.empty() || sl.size() == s.slices.size()) return false;
         s.slices = std::move (sl);
         s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize, picks());
@@ -785,7 +857,7 @@ bool AutoChopAudioProcessor::resetSlices()
 {
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        auto sl = ac::sliceAudioSized (s.source->buf, s.source->rate, s.loopBpm, s.sliceSize);
+        auto sl = speedSlices (s, s.sliceSize, -1);
         if (sl.empty()) return false;
         bool same = sl.size() == s.slices.size();
         for (size_t i = 0; same && i < sl.size(); ++i) same = sl[i].start == s.slices[i].start && sl[i].end == s.slices[i].end;
@@ -1042,10 +1114,12 @@ void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     juce::MemoryBlock audioBlob;
     if (s->hasAudio())
     {
-        const auto& b = s->source->buf;
+        const auto& b = (s->original != nullptr ? s->original : s->source)->buf;   // 1.6: the original; SPEED rebuilds the rest
         chopTree.setProperty ("name", s->name, nullptr);
         chopTree.setProperty ("path", s->path, nullptr);
         chopTree.setProperty ("rate", s->source->rate, nullptr);
+        chopTree.setProperty ("speed", (double) s->speed, nullptr);
+        chopTree.setProperty ("keepPitch", s->keepPitch, nullptr);
         chopTree.setProperty ("channels", b.getNumChannels(), nullptr);
         chopTree.setProperty ("frames", b.getNumSamples(), nullptr);
         chopTree.setProperty ("loopBpm", s->loopBpm, nullptr);
@@ -1138,12 +1212,15 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
                     if (v & 0x800000) v |= ~0xffffff;
                     src->buf.setSample (c, i, (float) (v / q24));
                 }
-            s->source = src;
+            s->original = src;
+            s->speed = juce::jlimit (0.5f, 2.0f, (float) (double) chopTree.getProperty ("speed", 1.0));   // before 1.6: 1x
+            s->keepPitch = (bool) chopTree.getProperty ("keepPitch", false);
+            s->source = makeSpeedSource (src, s->speed, s->keepPitch);   // deterministic: the same audio the slices were made on
             s->name = chopTree["name"].toString();
             s->path = chopTree["path"].toString();
             s->loopBpm = (double) chopTree.getProperty ("loopBpm", 120.0);
             s->detectedBpm = (double) chopTree.getProperty ("detectedBpm", s->loopBpm);
-            s->loopBeats = ac::loopBeatsFor (frames, rate, s->loopBpm);
+            s->loopBeats = ac::loopBeatsFor (s->source->buf.getNumSamples(), rate, s->loopBpm);
             s->norm = bitsFloat (chopTree["norm"].toString());
             if (! (s->norm > 0.0f && s->norm < 100.0f)) s->norm = 1.0f;
             for (auto& tok : juce::StringArray::fromTokens (chopTree["slices"].toString(), ";", ""))
@@ -1151,10 +1228,10 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
                 auto f = juce::StringArray::fromTokens (tok, ",", "");
                 if (f.size() != 4) continue;
                 ac::Slice x; x.start = f[0].getIntValue(); x.end = f[1].getIntValue(); x.rms = bitsFloat (f[2]); x.peak = bitsFloat (f[3]);
-                if (x.start >= 0 && x.end <= frames && x.end > x.start) s->slices.push_back (x);
+                if (x.start >= 0 && x.end <= s->source->buf.getNumSamples() && x.end > x.start) s->slices.push_back (x);
             }
             s->sliceSize = juce::jlimit (0, ac::numSizes - 1, (int) chopTree.getProperty ("sliceSize", ac::sizeSyllable));   // before 1.3: syllables
-            if (s->slices.empty()) s->slices = ac::sliceAudioSized (src->buf, rate, s->loopBpm, s->sliceSize);
+            if (s->slices.empty()) s->slices = speedSlices (*s, s->sliceSize, -1);
             s->pattern = ac::Pattern::fromString (chopTree["pattern"].toString());
             s->picker = juce::jlimit (ac::pickerLegacy, ac::pickerSpread, (int) chopTree.getProperty ("picker", ac::pickerLegacy));   // older sessions: RANDOM as before
             bool ok = s->pattern.bars > 0;
@@ -1175,6 +1252,7 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     sizeHeld.store ((bool) chopTree.getProperty ("sizeHeld", false));
     uiScale.store (juce::jlimit (0.8f, 1.6f, (float) (double) chopTree.getProperty ("uiScale", 1.0)));
     const bool hadSize = tree.getChildWithProperty ("id", "size").isValid();
+    const bool hadSpeed = tree.getChildWithProperty ("id", "speed").isValid();
     apvts.replaceState (tree);
     if (! hadSize)   // a session from before 1.3: keep its exact sound (FADE 0 = the old edges)
     {
@@ -1190,6 +1268,15 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     {
         auto* prm = apvts.getParameter ("size");
         prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (s->hasAudio() ? s->sliceSize : ac::sizeSyllable)));
+    }
+    if (s->hasAudio() || ! hadSpeed)   // 1.6: SPEED always matches the audio the slices were made on (sessions from before 1.6: 1x, keep pitch off)
+    {
+        int idx = ac::speedNormalIdx;
+        for (int i = 0; i < ac::numSpeeds; ++i) if (std::abs (ac::speedFor (i) - s->speed) < 1.0e-4f) idx = i;
+        auto* sp = apvts.getParameter ("speed");
+        sp->setValueNotifyingHost (sp->convertTo0to1 ((float) idx));
+        auto* kp = apvts.getParameter ("keepPitch");
+        kp->setValueNotifyingHost (s->keepPitch ? 1.0f : 0.0f);
     }
 }
 
