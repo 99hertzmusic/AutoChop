@@ -87,9 +87,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     jassert (styles.size() == ac::numStyles);
     l.add (std::make_unique<AudioParameterChoice> (id ("style"), "Style", styles, ac::deepHouse));
     l.add (std::make_unique<AudioParameterChoice> (id ("bars"), "Bars", StringArray { "1 Bar", "2 Bars", "4 Bars", "8 Bars" }, ac::defaultBarsIdx));
-    l.add (std::make_unique<AudioParameterFloat> (id ("pitch"), "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 0.01f), 0.0f,
+    l.add (std::make_unique<AudioParameterFloat> (id ("pitch"), "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,   // 1.5.1: whole semitones only (Sam)
                AudioParameterFloatAttributes().withLabel ("st")
-                   .withStringFromValueFunction ([] (float v, int) { return (v > 0.005f ? "+" : "") + String (v, 2); })));
+                   .withStringFromValueFunction ([] (float v, int) { const int st = juce::roundToInt (v); return (st > 0 ? "+" : "") + String (st); })
+                   .withValueFromStringFunction ([] (const String& t) { return (float) juce::roundToInt (t.getFloatValue()); })));
     l.add (std::make_unique<AudioParameterFloat> (id ("tone"), "Tone", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, pct));
     l.add (std::make_unique<AudioParameterFloat> (id ("swing"), "Swing", NormalisableRange<float> (50.0f, 75.0f, 0.5f), ac::styleSwing (ac::deepHouse), pct));
     l.add (std::make_unique<AudioParameterFloat> (id ("gate"), "Gate", NormalisableRange<float> (10.0f, 100.0f, 1.0f), 100.0f, pct));
@@ -136,8 +137,8 @@ void AutoChopAudioProcessor::prepareToPlay (double sampleRate, int)
 ac::EngineParams AutoChopAudioProcessor::readParams() const
 {
     ac::EngineParams p;
-    // (0.01 st steps: the range's float snapping leaves 0 as 2.7e-7, so snap it back here)
-    p.pitch = std::round (pPitch->load() * 100.0f) / 100.0f; p.tone = pTone->load(); p.swing = pSwing->load(); p.gate = pGate->load();
+    p.pitch = std::round (pPitch->load());   // 1.5.1: whole semitones (also catches float snapping like 2.7e-7)
+    p.tone = pTone->load(); p.swing = pSwing->load(); p.gate = pGate->load();
     p.fade = pFade->load();
     p.space = pSpace->load(); p.mix = pMix->load(); p.sync = juce::jlimit (0, ac::numSync - 1, (int) pSync->load());
     p.move = pMove->load(); p.moveShape = juce::jlimit (0, ac::numMoveShapes - 1, (int) pMoveShape->load());
@@ -1179,6 +1180,11 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     {
         auto* f = apvts.getParameter ("fade");
         f->setValueNotifyingHost (f->convertTo0to1 (0.0f));
+    }
+    {   // 1.5.1: PITCH is whole semitones; an older session's fractional pitch rounds to the nearest one
+        auto* pp = apvts.getParameter ("pitch");
+        const float v = pp->convertFrom0to1 (pp->getValue());
+        if (std::abs (v - std::round (v)) > 1.0e-4f) pp->setValueNotifyingHost (pp->convertTo0to1 (std::round (v)));
     }
     if (! hadSize || s->hasAudio())   // sessions from before 1.3 were syllables; and the size always matches the saved slices
     {

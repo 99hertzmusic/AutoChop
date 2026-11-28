@@ -1555,7 +1555,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
         b->onClick = [this, t] { showTab (t); };
         addAndMakeVisible (b);
     }
-    addKnob ("pitch", "PITCH", tabPitch).slider.setTooltip ("Pitch in semitones (fine steps: drag slowly)");
+    addKnob ("pitch", "PITCH", tabPitch).slider.setTooltip ("Pitch in whole semitones");
     addKnob ("formant", "FORMANT", tabPitch).slider.setTooltip ("Moves the voice's character up or down without changing the note");
     addKnob ("random", "RANDOM", tabVary).slider.setTooltip ("Changes a few chops a little each bar (the same way for the same bar)");
     for (auto* b : { &chipmunkKey, &fillsKey, &chokeKey }) { b->setClickingTogglesState (false); addChildComponent (b); }
@@ -1967,8 +1967,8 @@ void AutoChopAudioProcessorEditor::timerCallback()
 
     auto v = [this] (const char* id) { return proc.apvts.getRawParameterValue (id)->load(); };
     const float pitch = v ("pitch");
-    const auto pitchText = std::abs (pitch) < 0.005f ? juce::String ("0 ST")
-                         : (pitch > 0 ? "+" : "") + juce::String (pitch, std::abs (pitch - std::round (pitch)) < 0.005f ? 0 : 2) + " ST";
+    const int pst = juce::roundToInt (pitch);   // 1.5.1: whole semitones only
+    const auto pitchText = pst == 0 ? juce::String ("0 ST") : (pst > 0 ? "+" : "") + juce::String (pst) + " ST";
     for (auto* k : knobs) if (k->paramId == "pitch") k->value = pitchText;
     const float fm = v ("formant");
     knob ("formant")->value = std::abs (fm) < 0.005f ? juce::String ("0") : (fm > 0 ? "+" : "") + juce::String (fm, 1);

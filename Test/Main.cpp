@@ -2085,7 +2085,7 @@ static void snapshots (const juce::File& outDir)
           [] (AutoChopAudioProcessorEditor& e) { e.showBrowser (true); });
     snap ("ui-17-locked-chop.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p)
           { setParam (p, "style", ac::stutterHouse); setParam (p, "size", ac::sizeWord); p.regenerateIfNeeded(); p.editChop (1, [] (ac::Event& e) { e.locked = true; }); p.setSizeByHand (ac::sizeWord); }, nullptr);
-    snap ("ui-18-pitch-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.5f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
+    snap ("ui-18-pitch-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.0f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
     snap ("ui-19-vary-tab.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "fills", 1); setParam (p, "random", 30); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (2); });
@@ -2097,7 +2097,7 @@ static void snapshots (const juce::File& outDir)
     // 1.5: every tab at the smallest window size (80 %)
     snapScale = 0.8f;
     snap ("small-1-sound.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "style", ac::stutterHouse); p.regenerateIfNeeded(); }, nullptr);
-    snap ("small-2-pitch.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.5f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
+    snap ("small-2-pitch.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "pitch", 3.0f); setParam (p, "chipmunk", 0); setParam (p, "formant", -2.0f); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (1); });
     snap ("small-3-vary.png", hz::LicenceInfo::pro, nullptr, true, [] (ACP& p) { setParam (p, "fills", 1); setParam (p, "random", 30); },
           [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (2); });
@@ -2280,6 +2280,24 @@ static void v15Tests()
         c->chopWithSeed (12);
         check (c->getSnapshot()->picker == ac::pickerSpread, "a new CHOP in an old session uses the 1.5 picker");
     }
+    {
+        // 1.5.1: PITCH is whole semitones (parameter, host text, and old sessions round on load).
+        auto a = makeProc();
+        setParam (*a, "pitch", 2.7f);
+        auto* pp = a->apvts.getParameter ("pitch");
+        const float v = pp->convertFrom0to1 (pp->getValue());
+        check (v == 3.0f && pp->getCurrentValueAsText() == "+3", "PITCH snaps to whole semitones (2.7 -> " + juce::String (v) + ", host shows " + pp->getCurrentValueAsText() + ")");
+        juce::MemoryBlock st; a->getStateInformation (st);
+        juce::MemoryInputStream in (st, false); const int magic = in.readInt(), ver = in.readInt(); const auto xs = in.readInt64();
+        juce::MemoryBlock xb; in.readIntoMemoryBlock (xb, (size_t) xs); const auto as = in.readInt64(); juce::MemoryBlock ab; if (as > 0) in.readIntoMemoryBlock (ab, (size_t) as);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (xb.getData(), (int) xb.getSize());
+        for (auto* e : xml->getChildIterator()) if (e->getStringAttribute ("id") == "pitch") e->setAttribute ("value", 2.6);   // a 1.4 session at +2.6
+        juce::MemoryBlock xb2; juce::AudioProcessor::copyXmlToBinary (*xml, xb2);
+        juce::MemoryBlock rebuilt; { juce::MemoryOutputStream o (rebuilt, false); o.writeInt (magic); o.writeInt (ver); o.writeInt64 ((juce::int64) xb2.getSize()); o.write (xb2.getData(), xb2.getSize()); o.writeInt64 ((juce::int64) ab.getSize()); if (ab.getSize()) o.write (ab.getData(), ab.getSize()); }
+        auto b = makeProc(); b->setStateInformation (rebuilt.getData(), (int) rebuilt.getSize());
+        auto* bp = b->apvts.getParameter ("pitch");
+        check (bp->convertFrom0to1 (bp->getValue()) == 3.0f, "an old session at +2.6 opens at +3 (" + juce::String (bp->convertFrom0to1 (bp->getValue())) + ")");
+    }
 }
 
 #include "Variety.h"
@@ -2308,6 +2326,7 @@ int main (int argc, char** argv)
     }
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
+    if (argc > 1 && juce::String (argv[1]) == "grid") { gridTests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "v15") { v15Tests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "v14") { v14Tests (juce::File::getSpecialLocation (juce::File::tempDirectory)); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "latedbg")
