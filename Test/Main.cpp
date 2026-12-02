@@ -14,6 +14,7 @@
 #include <complex>
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
+#include "BinaryData.h"
 #include "LicenceTests.h"
 #include <cmath>
 #include <atomic>
@@ -2504,6 +2505,309 @@ static void v16Tests()
 
 #include "Variety.h"
 
+// ── Sales-page video (Sam, 2 Dec 2026): 1920x1080, the 1.6 UI full frame + one caption line ─────────────
+// Our own VocalMaker vocal (take-me-higher, 128 BPM) at 126 BPM. Every step is a real click on the real editor
+// (offscreen); the audio is the processor's own output for the same frames, split at each event so a change lands on
+// the sample it happens at. DRAG OUT's file drag is an OS drag (can't run offscreen): drawn as the file leaving the
+// tile, and the WAV it would hand over is rendered next to the video. Writes <dir>/frames.mp4, audio.wav, timeline.txt.
+namespace pagevid
+{
+    struct Ev
+    {
+        double t;
+        std::function<void()> act;
+        std::function<juce::Point<int>()> at;   // where the cursor clicks (editor coords), or null
+        juce::Button* press = nullptr;
+        juce::String caption;
+    };
+    static juce::Path arrow()
+    {
+        juce::Path p;
+        p.startNewSubPath (0, 0); p.lineTo (0, 21); p.lineTo (5, 16); p.lineTo (9, 25); p.lineTo (12.5f, 23.5f);
+        p.lineTo (8.5f, 15); p.lineTo (15, 15); p.closeSubPath();
+        return p;
+    }
+    static void drawCursor (juce::Graphics& g, juce::Point<float> pos, float pressAmt, juce::Colour accent, float ring)
+    {
+        if (ring >= 0.0f && ring < 1.0f)
+        {
+            const float r = 10.0f + 26.0f * ring;
+            g.setColour (accent.withAlpha (0.75f * (1.0f - ring)));
+            g.drawEllipse (pos.x - r, pos.y - r, r * 2, r * 2, 3.0f);
+        }
+        auto p = arrow();
+        p.applyTransform (juce::AffineTransform::scale (1.45f * (1.0f - 0.12f * pressAmt)).translated (pos));
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillPath (p, juce::AffineTransform::translation (2, 3));
+        g.setColour (juce::Colours::white);
+        g.fillPath (p);
+        g.setColour (juce::Colours::black);
+        g.strokePath (p, juce::PathStrokeType (1.6f));
+    }
+    // a file being dragged (Finder style): a small page + its name
+    static void drawFileChip (juce::Graphics& g, juce::Point<float> pos, const juce::String& name, juce::Font f, float alpha)
+    {
+        if (alpha <= 0.0f) return;
+        const float w = 34 + juce::GlyphArrangement::getStringWidth (f, name) + 18, h = 40;
+        juce::Rectangle<float> r (pos.x + 16, pos.y + 18, w, h);
+        g.setColour (juce::Colours::black.withAlpha (0.4f * alpha)); g.fillRoundedRectangle (r.translated (2, 4), 7);
+        g.setColour (juce::Colour (0xff2a2b30).withAlpha (0.94f * alpha)); g.fillRoundedRectangle (r, 7);
+        g.setColour (juce::Colours::white.withAlpha (0.18f * alpha)); g.drawRoundedRectangle (r.reduced (0.5f), 7, 1);
+        juce::Path page;   // a page with a folded corner
+        const float px = r.getX() + 11, py = r.getY() + 8;
+        page.startNewSubPath (px, py); page.lineTo (px + 12, py); page.lineTo (px + 18, py + 6); page.lineTo (px + 18, py + 24); page.lineTo (px, py + 24); page.closeSubPath();
+        g.setColour (juce::Colours::white.withAlpha (0.9f * alpha)); g.fillPath (page);
+        g.setColour (juce::Colour (0xff2a2b30).withAlpha (alpha));
+        for (int i = 0; i < 4; ++i) g.fillRect (px + 3.0f, py + 10.0f + i * 3.5f, i % 2 ? 9.0f : 12.0f, 1.4f);
+        g.setFont (f);
+        g.setColour (juce::Colours::white.withAlpha (alpha));
+        g.drawText (name, r.withTrimmedLeft (36), juce::Justification::centredLeft);
+    }
+    static float ease (float x) { x = juce::jlimit (0.0f, 1.0f, x); return x * x * (3.0f - 2.0f * x); }
+
+    static void findAll (juce::Component& root, const juce::String& text, juce::Array<juce::TextButton*>& out)
+    {
+        for (auto* c : root.getChildren())
+        {
+            if (auto* b = dynamic_cast<juce::TextButton*> (c)) if (b->getButtonText() == text) out.add (b);
+            findAll (*c, text, out);
+        }
+    }
+}
+
+static void pageVideo (const juce::File& outDir)
+{
+    using namespace pagevid;
+    std::printf ("\n== page video (1920x1080) ==\n");
+    auto dir = outDir.getChildFile ("page video");
+    dir.createDirectory();
+    // For a clean MY RHYTHMS column run with CFFIXED_USER_HOME=<an empty folder> (macOS reads ~/Music/99Hertz/AutoChop/Rhythms
+    // from there; HOME alone doesn't move it), e.g.  CFFIXED_USER_HOME=/tmp/empty AutoChopTest page <outdir>
+    constexpr int VW = 1920, VH = 1080, fps = 30;
+    const double sr = SR, bpm = 126.0;
+    const int spf = (int) (sr / fps);
+    const juce::Colour accent (0xffff5fa2), silk (0xffe4e5e7);
+    const auto med = juce::Typeface::createSystemTypefaceFor (BinaryData::BarlowCondensedMedium_ttf, (size_t) BinaryData::BarlowCondensedMedium_ttfSize);
+    auto font = [med] (float size) { return juce::Font (juce::FontOptions (med).withHeight (size)).withExtraKerningFactor (0.04f); };
+
+    auto p = makeProc (hz::LicenceInfo::pro, sr, spf);
+    { hz::LicenceInfo li; li.kind = hz::LicenceInfo::pro; p->setLicenceInfo (li); }   // full version, no email on screen
+    setParam (*p, "size", 0.0f);   // back to the defaults makeProc changed for the old tests
+    { auto* f = p->apvts.getParameter ("fade"); f->setValueNotifyingHost (f->getDefaultValue()); }
+    PH ph; ph.bpm = bpm; ph.ppq = 0.0;
+    p->setPlayHead (&ph);
+    std::unique_ptr<juce::AudioProcessorEditor> edp (p->createEditor());
+    auto* ed = dynamic_cast<AutoChopAudioProcessorEditor*> (edp.get());
+    ed->setSize (1120, 700);
+    ProPanel* pro = nullptr; StyleBrowser* browser = nullptr; DragOutTile* tile = nullptr; StyleScreen* screen = nullptr;
+    for (auto* c : ed->getChildren())
+    {
+        if (auto* x = dynamic_cast<ProPanel*> (c)) pro = x;
+        if (auto* x = dynamic_cast<StyleBrowser*> (c)) browser = x;
+        if (auto* x = dynamic_cast<DragOutTile*> (c)) tile = x;
+        if (auto* x = dynamic_cast<StyleScreen*> (c)) screen = x;
+    }
+    if (pro != nullptr) pro->setVisible (false);
+    auto btn = [ed] (const juce::String& t, int which = 0) -> juce::TextButton*
+    {
+        juce::Array<juce::TextButton*> a; findAll (*ed, t, a);
+        return which < a.size() ? a[which] : nullptr;
+    };
+    auto* chopB = btn ("CHOP"); auto* sylB = btn ("SYL"); auto* wordB = btn ("WORD"); auto* x2 = btn ("2X"); auto* x1 = btn ("1X");
+    auto* keep = btn ("KEEP PITCH"); auto* fillsB = btn ("FILLS"); auto* pitchTab = btn ("PITCH+SPEED"); auto* varyTab = btn ("VARY");
+    check (browser && tile && screen && chopB && sylB && wordB && x2 && x1 && keep && fillsB && pitchTab && varyTab, "page video: found every control");
+
+    auto click = [&] (juce::Button* b) { if (b != nullptr && b->onClick) b->onClick(); };
+    auto centreOf = [ed] (juce::Component* c) { return ed->getLocalArea (c, c->getLocalBounds()).getCentre(); };
+    auto styleRect = [&] (int style)   // StyleBrowser::itemRect
+    {
+        const float pad = 16.0f, gap = 12.0f, top = 40.0f, rowH = 34.0f;
+        const float colW = ((float) browser->getWidth() - 2 * pad - gap * ac::numCategories) / (ac::numCategories + 1);
+        const int c = ac::categoryOf (style);
+        int row = 0;
+        for (int s = 0; s < style; ++s) if (ac::categoryOf (s) == c) ++row;
+        return juce::Rectangle<float> (pad + c * (colW + gap), top + 20.0f + row * (rowH + 4.0f), colW, rowH);
+    };
+    auto pickVia = [&] (int style, bool down)
+    {
+        const auto pt = styleRect (style).getCentre();
+        juce::MouseEvent me (juce::Desktop::getInstance().getMainMouseSource(), pt, {}, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                             browser, browser, juce::Time::getCurrentTime(), pt, juce::Time::getCurrentTime(), 1, false);
+        if (down) browser->mouseDown (me); else browser->mouseMove (me);
+    };
+    auto styleAt = [&] (int style) { return ed->getLocalArea (browser, styleRect (style).toNearestInt()).getCentre(); };
+    const auto vocal = juce::File (vocalPath (0));
+    auto stretch = [&] { p->ensureStretched (bpm); };
+
+    const double bar = 4.0 * 60.0 / bpm;
+    auto B = [bar] (double b) { return b * bar; };
+    const int totalBars = 28;
+    const double seconds = totalBars * bar;
+    std::vector<Ev> ev;
+    juce::Point<int> dropPt;
+    juce::String outName;   // the file DRAG OUT hands over
+    bool fileOver = false; double dragOutAt = B (25.0);
+    juce::String styleLog;
+    auto u8 = [] (const char* s) { return juce::String::fromUTF8 (s); };
+
+    // 1. drop a vocal
+    ev.push_back ({ 0.0, nullptr, nullptr, nullptr, "Drop a vocal anywhere on AutoChop." });
+    ev.push_back ({ 0.9, [&] { fileOver = true; ed->setDropHover (true); }, nullptr, nullptr, {} });
+    ev.push_back ({ B (1.0) - 0.02, [&] { fileOver = false; ed->filesDropped ({ vocal.getFullPathName() }, 0, 0); stretch(); p->uiPlaying.store (true); }, [&] { return dropPt; }, nullptr, {} });
+    // 2. CHOP
+    ev.push_back ({ B (3.0) - 0.02, [&] { click (chopB); stretch(); }, [&] { return centreOf (chopB); }, chopB, "CHOP: a new pattern from the same vocal." });
+    ev.push_back ({ B (5.0) - 0.02, [&] { click (chopB); stretch(); }, [&] { return centreOf (chopB); }, chopB, {} });
+    // 3. three styles
+    ev.push_back ({ B (6.4), [&] { ed->showBrowser (true); }, [&] { return centreOf (screen); }, nullptr, u8 ("Switch style: Deep House \xe2\x86\x92 UK Garage \xe2\x86\x92 Stutter House.") });
+    ev.push_back ({ B (6.85), [&] { pickVia (ac::ukGarage, false); }, [&] { return styleAt (ac::ukGarage); }, nullptr, {} });
+    ev.push_back ({ B (7.0) - 0.02, [&] { pickVia (ac::ukGarage, true); stretch(); styleLog << ac::styleName (ac::ukGarage) << " / "; }, [&] { return styleAt (ac::ukGarage); }, nullptr, {} });
+    ev.push_back ({ B (8.4), [&] { ed->showBrowser (true); }, [&] { return centreOf (screen); }, nullptr, {} });
+    ev.push_back ({ B (8.85), [&] { pickVia (ac::stutterHouse, false); }, [&] { return styleAt (ac::stutterHouse); }, nullptr, {} });
+    ev.push_back ({ B (9.0) - 0.02, [&] { pickVia (ac::stutterHouse, true); stretch(); styleLog << ac::styleName (ac::stutterHouse); }, [&] { return styleAt (ac::stutterHouse); }, nullptr, {} });
+    // 4. CHOP SIZE (whichever isn't lit first, then the other)
+    juce::Button* sizeFirst = nullptr; juce::Button* sizeSecond = nullptr;
+    ev.push_back ({ B (11.0) - 0.02, [&] { click (sizeFirst); stretch(); }, [&] { return centreOf (sizeFirst != nullptr ? sizeFirst : (sylB->getToggleState() ? wordB : sylB)); }, nullptr, "CHOP SIZE: syllables or whole words." });
+    ev.push_back ({ B (13.0) - 0.02, [&] { click (sizeSecond); stretch(); }, [&] { return centreOf (sizeSecond != nullptr ? sizeSecond : (sylB->getToggleState() ? sylB : wordB)); }, nullptr, {} });
+    // 5. SPEED + KEEP PITCH
+    ev.push_back ({ B (14.4), [&] { click (pitchTab); }, [&] { return centreOf (pitchTab); }, nullptr, "SPEED 2X: the classic sped-up vocal, in time." });
+    ev.push_back ({ B (15.0) - 0.02, [&] { click (x2); stretch(); }, [&] { return centreOf (x2); }, nullptr, {} });
+    ev.push_back ({ B (17.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH on: twice as fast, same pitch." });
+    ev.push_back ({ B (19.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH off: an octave up again." });
+    ev.push_back ({ B (20.9) - 0.02, [&] { click (x1); stretch(); }, [&] { return centreOf (x1); }, nullptr, {} });
+    // 6. FILLS on the VARY tab (every 4 bars: the fill is bar 24)
+    ev.push_back ({ B (21.3), [&] { click (varyTab); }, [&] { return centreOf (varyTab); }, nullptr, "FILLS (VARY tab): a fill at the end of every 4 bars." });
+    ev.push_back ({ B (22.0) - 0.02, [&] { click (fillsB); stretch(); }, [&] { return centreOf (fillsB); }, fillsB, {} });
+    // 7. DRAG OUT
+    ev.push_back ({ dragOutAt, [&] { tile->repaint(); outName = p->suggestedFileName(); }, [&] { return centreOf (tile); }, nullptr, "DRAG OUT: the chopped loop as a WAV, straight into your DAW." });
+    std::sort (ev.begin(), ev.end(), [] (const Ev& a, const Ev& b) { return a.t < b.t; });
+
+    auto mp4 = dir.getChildFile ("frames.mp4");
+    mp4.deleteFile();
+    const juce::String cmd = "/opt/homebrew/bin/ffmpeg -loglevel error -y -f rawvideo -pix_fmt bgra -s 1920x1080 -r 30 -i - -c:v libx264 -crf 12 -preset medium -pix_fmt yuv420p \""
+                             + mp4.getFullPathName() + "\"";
+    FILE* pipe = popen (cmd.toRawUTF8(), "w");
+    const int frames = (int) std::ceil (seconds * fps);
+    juce::AudioBuffer<float> all (2, frames * spf);
+    all.clear();
+    const float sc = 1.375f;   // 1120x700 -> 1540x963
+    const int ew = juce::roundToInt (ed->getWidth() * sc), eh = juce::roundToInt (ed->getHeight() * sc);
+    const int ex = (VW - ew) / 2, ey = 22;
+    auto toFrame = [&] (juce::Point<int> e) { return juce::Point<float> (ex + e.x * sc, ey + e.y * sc); };
+    dropPt = ed->getLocalArea (nullptr, ed->getLocalBounds()).getCentre().translated (0, -60);
+    juce::Image frame (juce::Image::ARGB, VW, VH, true);
+    size_t next = 0;
+    juce::String caption, prevCaption, timeline;
+    double captionAt = -10.0;
+    const juce::Point<float> fileStart ((float) VW - 220.0f, (float) VH - 260.0f);
+    juce::Point<float> outEnd;   // set once the vocal is in (the chip has to fit in the frame)
+    auto cursorAt = [&] (double t, float& pressAmt, float& ring)
+    {
+        pressAmt = 0.0f; ring = -1.0f;
+        juce::Point<float> from = fileStart; double fromT = -1.0;
+        // DRAG OUT: press on the tile, then carry the file out of the window
+        if (t > dragOutAt && outEnd.isOrigin())
+        {
+            const float w = 34 + juce::GlyphArrangement::getStringWidth (font (22.0f), p->suggestedFileName()) + 18;
+            outEnd = { (float) VW - 24.0f - 16.0f - w, (float) ey + eh - 70.0f };
+        }
+        if (t > dragOutAt) { pressAmt = t < dragOutAt + 2.4 ? 1.0f : 0.0f; const float k = ease ((float) ((t - dragOutAt - 0.25) / 1.6)); return toFrame (centreOf (tile)) + (outEnd - toFrame (centreOf (tile))) * k; }
+        for (auto& e : ev)
+        {
+            if (! e.at) continue;
+            const auto pt = toFrame (e.at());
+            if (e.t <= t)
+            {
+                from = pt; fromT = e.t;
+                if (t - e.t < 0.45) ring = (float) ((t - e.t) / 0.45);
+                if (t - e.t < 0.12) pressAmt = 1.0f;
+                continue;
+            }
+            const double start = fromT < 0 ? 0.25 : juce::jmax (fromT + 0.15, e.t - 0.55);
+            const double dur = fromT < 0 ? 1.2 : 0.0;   // the dropped file glides in slowly
+            if (t < start) return from;
+            if (e.t - t < 0.06) pressAmt = 1.0f;
+            juce::ignoreUnused (dur);
+            return from + (pt - from) * ease ((float) ((t - start) / (e.t - 0.06 - start)));
+        }
+        return from;
+    };
+    for (int f = 0; f < frames; ++f)
+    {
+        const double t0 = (double) f / fps, t1 = (double) (f + 1) / fps;
+        int done = 0;
+        while (done < spf)
+        {
+            const double tNow = t0 + done / sr;
+            if (next < ev.size() && ev[next].t <= tNow + 1e-9)
+            {
+                auto& e = ev[next++];
+                if (sizeFirst == nullptr && e.caption.startsWith ("CHOP SIZE"))
+                {
+                    const bool sylOn = sylB->getToggleState();
+                    sizeFirst = sylOn ? wordB : sylB; sizeSecond = sylOn ? sylB : wordB;
+                }
+                if (e.act) e.act();
+                if (e.caption.isNotEmpty()) { prevCaption = caption; caption = e.caption; captionAt = e.t; }
+                timeline << juce::String (e.t, 2) << " s  " << (e.caption.isNotEmpty() ? e.caption : juce::String ("  (click)")) << "\n";
+                continue;
+            }
+            int n = spf - done;
+            if (next < ev.size() && ev[next].t < t1) n = juce::jlimit (1, spf - done, (int) std::ceil ((ev[next].t - tNow) * sr));
+            juce::AudioBuffer<float> b (2, n); b.clear();
+            juce::MidiBuffer m;
+            p->processBlock (b, m);
+            ph.ppq += n / sr * bpm / 60.0;
+            for (int c = 0; c < 2; ++c) all.copyFrom (c, f * spf + done, b, c, 0, n);
+            done += n;
+        }
+        for (auto& e : ev) if (e.press != nullptr)
+        {
+            if (t0 > e.t - 0.07 && t0 < e.t + 0.12) e.press->setState (juce::Button::buttonDown);
+            else if (t0 >= e.t + 0.12 && t0 < e.t + 0.2) e.press->setState (juce::Button::buttonNormal);
+        }
+        ed->timerCallback();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (1);
+        {
+            juce::Graphics g (frame);
+            g.fillAll (juce::Colour (0xff0e0f11));
+            g.drawImageAt (ed->createComponentSnapshot (ed->getLocalBounds(), true, sc), ex, ey);
+            const juce::Rectangle<int> capArea (0, ey + eh + 8, VW, VH - (ey + eh + 8) - 6);
+            const float k = juce::jlimit (0.0f, 1.0f, (float) ((t0 - captionAt) / 0.25));
+            g.setFont (font (36.0f));
+            if (k < 1.0f && prevCaption.isNotEmpty()) { g.setColour (silk.withAlpha (1.0f - k)); g.drawText (prevCaption, capArea, juce::Justification::centred); }
+            g.setColour (silk.withAlpha (k));
+            g.drawText (caption, capArea, juce::Justification::centred);
+            float pressAmt, ring;
+            const auto cp = cursorAt (t0, pressAmt, ring);
+            if (t0 < B (1.0)) drawFileChip (g, cp, vocal.getFileName(), font (22.0f), 1.0f);
+            if (t0 > dragOutAt + 0.2 && t0 < dragOutAt + 2.4) drawFileChip (g, cp, outName, font (22.0f), juce::jmin (1.0f, (float) (t0 - dragOutAt - 0.2) / 0.2f));
+            drawCursor (g, cp, pressAmt, accent, ring);
+        }
+        juce::Image::BitmapData bd (frame, juce::Image::BitmapData::readOnly);
+        for (int y = 0; y < VH; ++y) fwrite (bd.getLinePointer (y), 4, (size_t) VW, pipe);
+    }
+    pclose (pipe);
+    {
+        auto wav = dir.getChildFile ("audio.wav");
+        wav.deleteFile();
+        std::unique_ptr<juce::OutputStream> os (wav.createOutputStream());
+        juce::WavAudioFormat fmt;   // 32-bit float: the finish script sets the level
+        auto w = fmt.createWriterFor (os, juce::AudioFormatWriterOptions().withSampleRate (sr).withNumChannels (2).withBitsPerSample (32));
+        if (w) w->writeFromAudioSampleBuffer (all, 0, all.getNumSamples());
+    }
+    {   // the WAV DRAG OUT hands over at that moment
+        juce::String err;
+        p->renderToFile (dir.getChildFile ("drag out - " + p->suggestedFileName()), err);
+    }
+    timeline << "styles: Deep House / " << styleLog << "\n";
+    dir.getChildFile ("timeline.txt").replaceWithText (timeline);
+    std::printf ("%s", timeline.toRawUTF8());
+    float peak = all.getMagnitude (0, all.getNumSamples());
+    check (mp4.getSize() > 100000 && peak > 0.05f, "page video: frames + audio written (peak " + juce::String (peak, 2) + ", " + juce::String (seconds, 1) + " s)");
+    edp = nullptr;
+    p->setPlayHead (nullptr);
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2527,6 +2831,7 @@ int main (int argc, char** argv)
         variety::run (d, false); variety::run (d, true); variety::wavs (d, false); variety::wavs (d, true); return 0;
     }
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
+    if (argc > 2 && juce::String (argv[1]) == "page") { pageVideo (juce::File (juce::String (argv[2]))); return failures == 0 ? 0 : 1; }   // the 1920x1080 sales-page video
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "grid") { gridTests(); return failures == 0 ? 0 : 1; }
     if (argc > 2 && juce::String (argv[1]) == "speedwavs") { variety::speedWavs (juce::File (juce::String (argv[2]))); return 0; }
