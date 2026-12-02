@@ -2506,7 +2506,7 @@ static void v16Tests()
 #include "Variety.h"
 
 // ── Sales-page video (Sam, 2 Dec 2026): 1920x1080, the 1.6 UI full frame + one caption line ─────────────
-// Our own VocalMaker vocal (take-me-higher, 128 BPM) at 126 BPM. Every step is a real click on the real editor
+// A vocal given on the command line (default our own VocalMaker take-me-higher) at 132 BPM. Every step is a real click on the real editor
 // (offscreen); the audio is the processor's own output for the same frames, split at each event so a change lands on
 // the sample it happens at. DRAG OUT's file drag is an OS drag (can't run offscreen): drawn as the file leaving the
 // tile, and the WAV it would hand over is rendered next to the video. Writes <dir>/frames.mp4, audio.wav, timeline.txt.
@@ -2575,7 +2575,7 @@ namespace pagevid
     }
 }
 
-static void pageVideo (const juce::File& outDir)
+static void pageVideo (const juce::File& outDir, const juce::File& vocal, const juce::String& shownName, double vocalBpm)
 {
     using namespace pagevid;
     std::printf ("\n== page video (1920x1080) ==\n");
@@ -2584,7 +2584,7 @@ static void pageVideo (const juce::File& outDir)
     // For a clean MY RHYTHMS column run with CFFIXED_USER_HOME=<an empty folder> (macOS reads ~/Music/99Hertz/AutoChop/Rhythms
     // from there; HOME alone doesn't move it), e.g.  CFFIXED_USER_HOME=/tmp/empty AutoChopTest page <outdir>
     constexpr int VW = 1920, VH = 1080, fps = 30;
-    const double sr = SR, bpm = 126.0;
+    const double sr = SR, bpm = 132.0;   // speed garage / UKG tempo; the vocal is stretched to it (STRETCH)
     const int spf = (int) (sr / fps);
     const juce::Colour accent (0xffff5fa2), silk (0xffe4e5e7);
     const auto med = juce::Typeface::createSystemTypefaceFor (BinaryData::BarlowCondensedMedium_ttf, (size_t) BinaryData::BarlowCondensedMedium_ttfSize);
@@ -2636,49 +2636,64 @@ static void pageVideo (const juce::File& outDir)
         if (down) browser->mouseDown (me); else browser->mouseMove (me);
     };
     auto styleAt = [&] (int style) { return ed->getLocalArea (browser, styleRect (style).toNearestInt()).getCentre(); };
-    const auto vocal = juce::File (vocalPath (0));
     auto stretch = [&] { p->ensureStretched (bpm); };
 
     const double bar = 4.0 * 60.0 / bpm;
     auto B = [bar] (double b) { return b * bar; };
-    const int totalBars = 28;
+    const int totalBars = 22;
     const double seconds = totalBars * bar;
     std::vector<Ev> ev;
     juce::Point<int> dropPt;
     juce::String outName;   // the file DRAG OUT hands over
-    bool fileOver = false; double dragOutAt = B (25.0);
+    bool fileOver = false; double dragOutAt = B (20.0);
     juce::String styleLog;
     auto u8 = [] (const char* s) { return juce::String::fromUTF8 (s); };
 
-    // 1. drop a vocal
-    ev.push_back ({ 0.0, nullptr, nullptr, nullptr, "Drop a vocal anywhere on AutoChop." });
-    ev.push_back ({ 0.9, [&] { fileOver = true; ed->setDropHover (true); }, nullptr, nullptr, {} });
-    ev.push_back ({ B (1.0) - 0.02, [&] { fileOver = false; ed->filesDropped ({ vocal.getFullPathName() }, 0, 0); stretch(); p->uiPlaying.store (true); }, [&] { return dropPt; }, nullptr, {} });
+    // Sam's storyboard (2 Dec): the drop, CHOP, three garage styles, CHOP SIZE, SPEED + KEEP PITCH, FILLS, then the payoff
+    // (Deep House by WORD, 4 bars), then DRAG OUT. Every section is heard at real speed; only the cursor is quick.
+    auto loadVocal = [&]
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (vocal));
+        if (r == nullptr) return;
+        juce::AudioBuffer<float> b ((int) juce::jlimit (1u, 2u, r->numChannels), (int) r->lengthInSamples);
+        r->read (&b, 0, b.getNumSamples(), 0, true, b.getNumChannels() > 1);
+        p->loadAudio (b, r->sampleRate, shownName, {}, 4242u, vocalBpm);   // the name on screen, never the path
+    };
+    auto style = [&] (double at, int st, const juce::String& cap)
+    {
+        ev.push_back ({ B (at) - 0.42, [&] { ed->showBrowser (true); }, [&] { return centreOf (screen); }, nullptr, cap });
+        ev.push_back ({ B (at) - 0.2, [&, st] { pickVia (st, false); }, [&, st] { return styleAt (st); }, nullptr, {} });
+        ev.push_back ({ B (at) - 0.02, [&, st] { pickVia (st, true); stretch(); styleLog << ac::styleName (st) << " / "; }, [&, st] { return styleAt (st); }, nullptr, {} });
+    };
+    // 1. drop a vocal (UK Garage is picked before, so the first thing heard is a garage chop)
+    p->pickStyle (ac::ukGarage);
+    ev.push_back ({ 0.0, nullptr, nullptr, nullptr, "Drop a vocal on it." });
+    ev.push_back ({ 0.75, [&] { fileOver = true; ed->setDropHover (true); }, nullptr, nullptr, {} });
+    ev.push_back ({ B (1.0) - 0.02, [&] { fileOver = false; ed->setDropHover (false); loadVocal(); stretch(); p->uiPlaying.store (true); }, [&] { return dropPt; }, nullptr, {} });
     // 2. CHOP
-    ev.push_back ({ B (3.0) - 0.02, [&] { click (chopB); stretch(); }, [&] { return centreOf (chopB); }, chopB, "CHOP: a new pattern from the same vocal." });
-    ev.push_back ({ B (5.0) - 0.02, [&] { click (chopB); stretch(); }, [&] { return centreOf (chopB); }, chopB, {} });
-    // 3. three styles
-    ev.push_back ({ B (6.4), [&] { ed->showBrowser (true); }, [&] { return centreOf (screen); }, nullptr, u8 ("Switch style: Deep House \xe2\x86\x92 UK Garage \xe2\x86\x92 Stutter House.") });
-    ev.push_back ({ B (6.85), [&] { pickVia (ac::ukGarage, false); }, [&] { return styleAt (ac::ukGarage); }, nullptr, {} });
-    ev.push_back ({ B (7.0) - 0.02, [&] { pickVia (ac::ukGarage, true); stretch(); styleLog << ac::styleName (ac::ukGarage) << " / "; }, [&] { return styleAt (ac::ukGarage); }, nullptr, {} });
-    ev.push_back ({ B (8.4), [&] { ed->showBrowser (true); }, [&] { return centreOf (screen); }, nullptr, {} });
-    ev.push_back ({ B (8.85), [&] { pickVia (ac::stutterHouse, false); }, [&] { return styleAt (ac::stutterHouse); }, nullptr, {} });
-    ev.push_back ({ B (9.0) - 0.02, [&] { pickVia (ac::stutterHouse, true); stretch(); styleLog << ac::styleName (ac::stutterHouse); }, [&] { return styleAt (ac::stutterHouse); }, nullptr, {} });
-    // 4. CHOP SIZE (whichever isn't lit first, then the other)
+    ev.push_back ({ B (3.0) - 0.02, [&] { click (chopB); stretch(); }, [&] { return centreOf (chopB); }, chopB, "CHOP: a new pattern." });
+    // 3. styles
+    style (5.0, ac::speedGarage, "Pick a style.");
+    style (7.0, ac::stutterHouse, {});
+    // 4. CHOP SIZE (whichever isn't lit first, ending on WORD)
     juce::Button* sizeFirst = nullptr; juce::Button* sizeSecond = nullptr;
-    ev.push_back ({ B (11.0) - 0.02, [&] { click (sizeFirst); stretch(); }, [&] { return centreOf (sizeFirst != nullptr ? sizeFirst : (sylB->getToggleState() ? wordB : sylB)); }, nullptr, "CHOP SIZE: syllables or whole words." });
-    ev.push_back ({ B (13.0) - 0.02, [&] { click (sizeSecond); stretch(); }, [&] { return centreOf (sizeSecond != nullptr ? sizeSecond : (sylB->getToggleState() ? sylB : wordB)); }, nullptr, {} });
+    ev.push_back ({ B (9.0) - 0.02, [&] { click (sizeFirst); stretch(); }, [&] { return centreOf (sizeFirst != nullptr ? sizeFirst : (wordB->getToggleState() ? sylB : wordB)); }, nullptr, "CHOP SIZE: syllables or words." });
+    ev.push_back ({ B (10.0) - 0.02, [&] { click (sizeSecond); stretch(); }, [&] { return centreOf (sizeSecond != nullptr ? sizeSecond : wordB); }, nullptr, {} });
     // 5. SPEED + KEEP PITCH
-    ev.push_back ({ B (14.4), [&] { click (pitchTab); }, [&] { return centreOf (pitchTab); }, nullptr, "SPEED 2X: the classic sped-up vocal, in time." });
-    ev.push_back ({ B (15.0) - 0.02, [&] { click (x2); stretch(); }, [&] { return centreOf (x2); }, nullptr, {} });
-    ev.push_back ({ B (17.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH on: twice as fast, same pitch." });
-    ev.push_back ({ B (19.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH off: an octave up again." });
-    ev.push_back ({ B (20.9) - 0.02, [&] { click (x1); stretch(); }, [&] { return centreOf (x1); }, nullptr, {} });
-    // 6. FILLS on the VARY tab (every 4 bars: the fill is bar 24)
-    ev.push_back ({ B (21.3), [&] { click (varyTab); }, [&] { return centreOf (varyTab); }, nullptr, "FILLS (VARY tab): a fill at the end of every 4 bars." });
-    ev.push_back ({ B (22.0) - 0.02, [&] { click (fillsB); stretch(); }, [&] { return centreOf (fillsB); }, fillsB, {} });
+    ev.push_back ({ B (10.75), [&] { click (pitchTab); }, [&] { return centreOf (pitchTab); }, nullptr, "SPEED 2X." });
+    ev.push_back ({ B (11.0) - 0.02, [&] { click (x2); stretch(); }, [&] { return centreOf (x2); }, nullptr, {} });
+    ev.push_back ({ B (12.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH on: fast, same pitch." });
+    ev.push_back ({ B (13.0) - 0.02, [&] { click (keep); stretch(); }, [&] { return centreOf (keep); }, keep, "KEEP PITCH off: the sped-up sound." });
+    ev.push_back ({ B (14.0) - 0.02, [&] { click (x1); stretch(); }, [&] { return centreOf (x1); }, nullptr, {} });
+    // 6. FILLS on the VARY tab (every 4 bars: bar 16 has one)
+    ev.push_back ({ B (14.3), [&] { click (varyTab); }, [&] { return centreOf (varyTab); }, nullptr, "FILLS: a fill every 4 bars." });
+    ev.push_back ({ B (14.6), [&] { click (fillsB); stretch(); }, [&] { return centreOf (fillsB); }, fillsB, {} });
+    // the payoff: Deep House, chopped by word, 4 bars
+    style (16.0, ac::deepHouse, "Deep House, by word.");
+    ev.push_back ({ B (16.0) - 0.01, [&] { if (! wordB->getToggleState()) { click (wordB); stretch(); } }, nullptr, nullptr, {} });   // (WORD is held from step 4)
     // 7. DRAG OUT
-    ev.push_back ({ dragOutAt, [&] { tile->repaint(); outName = p->suggestedFileName(); }, [&] { return centreOf (tile); }, nullptr, "DRAG OUT: the chopped loop as a WAV, straight into your DAW." });
+    ev.push_back ({ dragOutAt, [&] { tile->repaint(); outName = p->suggestedFileName(); }, [&] { return centreOf (tile); }, nullptr, "Drag it out as a WAV." });
     std::sort (ev.begin(), ev.end(), [] (const Ev& a, const Ev& b) { return a.t < b.t; });
 
     auto mp4 = dir.getChildFile ("frames.mp4");
@@ -2708,7 +2723,7 @@ static void pageVideo (const juce::File& outDir)
         if (t > dragOutAt && outEnd.isOrigin())
         {
             const float w = 34 + juce::GlyphArrangement::getStringWidth (font (22.0f), p->suggestedFileName()) + 18;
-            outEnd = { (float) VW - 24.0f - 16.0f - w, (float) ey + eh - 70.0f };
+            outEnd = { (float) VW - 60.0f - 16.0f - w * 1.15f, (float) ey + eh - 70.0f };   // the whole name stays in frame
         }
         if (t > dragOutAt) { pressAmt = t < dragOutAt + 2.4 ? 1.0f : 0.0f; const float k = ease ((float) ((t - dragOutAt - 0.25) / 1.6)); return toFrame (centreOf (tile)) + (outEnd - toFrame (centreOf (tile))) * k; }
         for (auto& e : ev)
@@ -2722,7 +2737,7 @@ static void pageVideo (const juce::File& outDir)
                 if (t - e.t < 0.12) pressAmt = 1.0f;
                 continue;
             }
-            const double start = fromT < 0 ? 0.25 : juce::jmax (fromT + 0.15, e.t - 0.55);
+            const double start = fromT < 0 ? 0.2 : juce::jmax (fromT + 0.08, e.t - 0.28);   // a quick cursor
             const double dur = fromT < 0 ? 1.2 : 0.0;   // the dropped file glides in slowly
             if (t < start) return from;
             if (e.t - t < 0.06) pressAmt = 1.0f;
@@ -2779,7 +2794,7 @@ static void pageVideo (const juce::File& outDir)
             g.drawText (caption, capArea, juce::Justification::centred);
             float pressAmt, ring;
             const auto cp = cursorAt (t0, pressAmt, ring);
-            if (t0 < B (1.0)) drawFileChip (g, cp, vocal.getFileName(), font (22.0f), 1.0f);
+            if (t0 < B (1.0)) drawFileChip (g, cp, shownName, font (22.0f), 1.0f);
             if (t0 > dragOutAt + 0.2 && t0 < dragOutAt + 2.4) drawFileChip (g, cp, outName, font (22.0f), juce::jmin (1.0f, (float) (t0 - dragOutAt - 0.2) / 0.2f));
             drawCursor (g, cp, pressAmt, accent, ring);
         }
@@ -2799,7 +2814,7 @@ static void pageVideo (const juce::File& outDir)
         juce::String err;
         p->renderToFile (dir.getChildFile ("drag out - " + p->suggestedFileName()), err);
     }
-    timeline << "styles: Deep House / " << styleLog << "\n";
+    timeline << "styles: UK Garage (picked before the drop) / " << styleLog << "\n";
     dir.getChildFile ("timeline.txt").replaceWithText (timeline);
     std::printf ("%s", timeline.toRawUTF8());
     float peak = all.getMagnitude (0, all.getNumSamples());
@@ -2831,7 +2846,14 @@ int main (int argc, char** argv)
         variety::run (d, false); variety::run (d, true); variety::wavs (d, false); variety::wavs (d, true); return 0;
     }
     if (argc > 1 && juce::String (argv[1]) == "debugclick") { debugClick(); return 0; }
-    if (argc > 2 && juce::String (argv[1]) == "page") { pageVideo (juce::File (juce::String (argv[2]))); return failures == 0 ? 0 : 1; }   // the 1920x1080 sales-page video
+    // the 1920x1080 sales-page video:  AutoChopTest page <outdir> [vocal file] [name shown on screen] [vocal BPM]
+    // (default: our own take-me-higher; Sam's page take reads a Splice vocal from its own folder, never copied here)
+    if (argc > 2 && juce::String (argv[1]) == "page")
+    {
+        pageVideo (juce::File (juce::String (argv[2])), argc > 3 ? juce::File (juce::String (argv[3])) : juce::File (vocalPath (0)),
+                   argc > 4 ? juce::String (argv[4]) : juce::String (vocalFiles[0]), argc > 5 ? juce::String (argv[5]).getDoubleValue() : 128.0);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
     if (argc > 1 && juce::String (argv[1]) == "grid") { gridTests(); return failures == 0 ? 0 : 1; }
     if (argc > 2 && juce::String (argv[1]) == "speedwavs") { variety::speedWavs (juce::File (juce::String (argv[2]))); return 0; }
