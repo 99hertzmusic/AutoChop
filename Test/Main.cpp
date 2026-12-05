@@ -2575,15 +2575,19 @@ namespace pagevid
     }
 }
 
-static void pageVideo (const juce::File& outDir, const juce::File& vocal, const juce::String& shownName, double vocalBpm)
+// p3d (5 Dec 2026): the same take for the Blender 3D promo, as AutoDrumsTest promo3d does it: clean faceplate frames at 3x
+// (cursor, click rings and the file chips painted on, no caption), two more bars after DRAG OUT for the end card, and
+// layout.json (raised parts, clicks, captions, when the style list covers the faceplate) for the 3D buttons and knobs.
+static void pageVideo (const juce::File& outDir, const juce::File& vocal, const juce::String& shownName, double vocalBpm, bool p3d = false)
 {
     using namespace pagevid;
-    std::printf ("\n== page video (1920x1080) ==\n");
-    auto dir = outDir.getChildFile ("page video");
+    std::printf (p3d ? "\n== promo3d take ==\n" : "\n== page video (1920x1080) ==\n");
+    auto dir = outDir.getChildFile (p3d ? "promo3d" : "page video");
     dir.createDirectory();
     // For a clean MY RHYTHMS column run with CFFIXED_USER_HOME=<an empty folder> (macOS reads ~/Music/99Hertz/AutoChop/Rhythms
     // from there; HOME alone doesn't move it), e.g.  CFFIXED_USER_HOME=/tmp/empty AutoChopTest page <outdir>
-    constexpr int VW = 1920, VH = 1080, fps = 30;
+    int VW = 1920, VH = 1080;
+    constexpr int fps = 30;
     const double sr = SR, bpm = 132.0;   // speed garage / UKG tempo; the vocal is stretched to it (STRETCH)
     const int spf = (int) (sr / fps);
     const juce::Colour accent (0xffff5fa2), silk (0xffe4e5e7);
@@ -2640,7 +2644,7 @@ static void pageVideo (const juce::File& outDir, const juce::File& vocal, const 
 
     const double bar = 4.0 * 60.0 / bpm;
     auto B = [bar] (double b) { return b * bar; };
-    const int totalBars = 22;
+    const int totalBars = p3d ? 24 : 22;   // p3d: the drag out lands, then about two bars under the end card
     const double seconds = totalBars * bar;
     std::vector<Ev> ev;
     juce::Point<int> dropPt;
@@ -2698,22 +2702,52 @@ static void pageVideo (const juce::File& outDir, const juce::File& vocal, const 
 
     auto mp4 = dir.getChildFile ("frames.mp4");
     mp4.deleteFile();
-    const juce::String cmd = "/opt/homebrew/bin/ffmpeg -loglevel error -y -f rawvideo -pix_fmt bgra -s 1920x1080 -r 30 -i - -c:v libx264 -crf 12 -preset medium -pix_fmt yuv420p \""
-                             + mp4.getFullPathName() + "\"";
+    if (p3d) { VW = ed->getWidth() * 3; VH = ed->getHeight() * 3; }
+    const juce::String cmd = "/opt/homebrew/bin/ffmpeg -loglevel error -y -f rawvideo -pix_fmt bgra -s " + juce::String (VW) + "x" + juce::String (VH)
+                             + " -r 30 -i - -c:v libx264 -crf " + (p3d ? "10" : "12") + " -preset medium -pix_fmt yuv420p \"" + mp4.getFullPathName() + "\"";
     FILE* pipe = popen (cmd.toRawUTF8(), "w");
     const int frames = (int) std::ceil (seconds * fps);
     juce::AudioBuffer<float> all (2, frames * spf);
     all.clear();
-    const float sc = 1.375f;   // 1120x700 -> 1540x963
+    const float sc = p3d ? 3.0f : 1.375f;   // 1120x700 -> 1540x963 (p3d: 3360x2100)
     const int ew = juce::roundToInt (ed->getWidth() * sc), eh = juce::roundToInt (ed->getHeight() * sc);
-    const int ex = (VW - ew) / 2, ey = 22;
+    const int ex = p3d ? 0 : (VW - ew) / 2, ey = p3d ? 0 : 22;
+    juce::Array<juce::var> covered;   // p3d: when the style list is open over the faceplate
+    double coverFrom = -1.0;
+    struct PartSeen { juce::String kind, name; juce::Rectangle<int> rect; double from = -1.0; juce::Array<juce::var> spans; };
+    std::map<juce::String, PartSeen> partSeen;   // p3d: every raised part (button, knob) and when it's on screen
+    auto sampleParts = [&] (double t)
+    {
+        std::set<juce::String> now;
+        std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
+        {
+            for (auto* ch : c.getChildren())
+            {
+                if (! ch->isVisible() || ch == browser) continue;
+                const auto r = ed->getLocalArea (ch->getParentComponent(), ch->getBounds());
+                juce::String kind, name;
+                if (auto* b = dynamic_cast<juce::Button*> (ch); b != nullptr && r.getWidth() >= 16 && r.getHeight() >= 16)
+                { kind = b->getProperties().contains ("pill") ? "pill" : "button"; name = b->getButtonText(); }
+                else if (auto* sl = dynamic_cast<juce::Slider*> (ch); sl != nullptr && sl->isRotary()) { kind = "knob"; name = sl->getName(); }
+                else { walk (*ch); continue; }
+                const auto key = kind + "|" + name + "|" + r.toString();
+                now.insert (key);
+                auto& pv = partSeen[key];
+                if (pv.kind.isEmpty()) { pv.kind = kind; pv.name = name; pv.rect = r; }
+                if (pv.from < 0.0) pv.from = t;
+            }
+        };
+        walk (*ed);
+        for (auto& [key, pv] : partSeen)
+            if (pv.from >= 0.0 && now.count (key) == 0) { pv.spans.add (juce::var (juce::Array<juce::var> { pv.from, t })); pv.from = -1.0; }
+    };
     auto toFrame = [&] (juce::Point<int> e) { return juce::Point<float> (ex + e.x * sc, ey + e.y * sc); };
     dropPt = ed->getLocalArea (nullptr, ed->getLocalBounds()).getCentre().translated (0, -60);
     juce::Image frame (juce::Image::ARGB, VW, VH, true);
     size_t next = 0;
     juce::String caption, prevCaption, timeline;
     double captionAt = -10.0;
-    const juce::Point<float> fileStart ((float) VW - 220.0f, (float) VH - 260.0f);
+    const juce::Point<float> fileStart = p3d ? juce::Point<float> ((float) VW - 300.0f, (float) VH - 360.0f) : juce::Point<float> ((float) VW - 220.0f, (float) VH - 260.0f);
     juce::Point<float> outEnd;   // set once the vocal is in (the chip has to fit in the frame)
     auto cursorAt = [&] (double t, float& pressAmt, float& ring)
     {
@@ -2723,7 +2757,8 @@ static void pageVideo (const juce::File& outDir, const juce::File& vocal, const 
         if (t > dragOutAt && outEnd.isOrigin())
         {
             const float w = 34 + juce::GlyphArrangement::getStringWidth (font (22.0f), p->suggestedFileName()) + 18;
-            outEnd = { (float) VW - 60.0f - 16.0f - w * 1.15f, (float) ey + eh - 70.0f };   // the whole name stays in frame
+            const float k3 = p3d ? 1.6f : 1.0f;   // the chip is drawn bigger on the 3x faceplate
+            outEnd = { (float) VW - 60.0f * k3 - 16.0f * k3 - w * 1.15f * k3, (float) ey + eh - 70.0f * k3 };   // the whole name stays in frame
         }
         if (t > dragOutAt) { pressAmt = t < dragOutAt + 2.4 ? 1.0f : 0.0f; const float k = ease ((float) ((t - dragOutAt - 0.25) / 1.6)); return toFrame (centreOf (tile)) + (outEnd - toFrame (centreOf (tile))) * k; }
         for (auto& e : ev)
@@ -2782,18 +2817,34 @@ static void pageVideo (const juce::File& outDir, const juce::File& vocal, const 
         }
         ed->timerCallback();
         juce::MessageManager::getInstance()->runDispatchLoopUntil (1);
+        if (p3d)
+        {
+            sampleParts (t0);
+            const bool open = browser->isVisible();
+            if (open && coverFrom < 0.0) coverFrom = t0;
+            if (! open && coverFrom >= 0.0)
+            {
+                const auto r = ed->getLocalArea (browser, browser->getLocalBounds());
+                covered.add (juce::var (juce::Array<juce::var> { coverFrom, t0, r.getX(), r.getY(), r.getWidth(), r.getHeight() }));
+                coverFrom = -1.0;
+            }
+        }
         {
             juce::Graphics g (frame);
             g.fillAll (juce::Colour (0xff0e0f11));
             g.drawImageAt (ed->createComponentSnapshot (ed->getLocalBounds(), true, sc), ex, ey);
-            const juce::Rectangle<int> capArea (0, ey + eh + 8, VW, VH - (ey + eh + 8) - 6);
-            const float k = juce::jlimit (0.0f, 1.0f, (float) ((t0 - captionAt) / 0.25));
-            g.setFont (font (36.0f));
-            if (k < 1.0f && prevCaption.isNotEmpty()) { g.setColour (silk.withAlpha (1.0f - k)); g.drawText (prevCaption, capArea, juce::Justification::centred); }
-            g.setColour (silk.withAlpha (k));
-            g.drawText (caption, capArea, juce::Justification::centred);
+            if (! p3d)
+            {
+                const juce::Rectangle<int> capArea (0, ey + eh + 8, VW, VH - (ey + eh + 8) - 6);
+                const float k = juce::jlimit (0.0f, 1.0f, (float) ((t0 - captionAt) / 0.25));
+                g.setFont (font (36.0f));
+                if (k < 1.0f && prevCaption.isNotEmpty()) { g.setColour (silk.withAlpha (1.0f - k)); g.drawText (prevCaption, capArea, juce::Justification::centred); }
+                g.setColour (silk.withAlpha (k));
+                g.drawText (caption, capArea, juce::Justification::centred);
+            }
             float pressAmt, ring;
             const auto cp = cursorAt (t0, pressAmt, ring);
+            if (p3d) g.addTransform (juce::AffineTransform::scale (1.6f, 1.6f, cp.x, cp.y));   // cursor + chips sized for the 3x faceplate
             if (t0 < B (1.0)) drawFileChip (g, cp, shownName, font (22.0f), 1.0f);
             if (t0 > dragOutAt + 0.2 && t0 < dragOutAt + 2.4) drawFileChip (g, cp, outName, font (22.0f), juce::jmin (1.0f, (float) (t0 - dragOutAt - 0.2) / 0.2f));
             drawCursor (g, cp, pressAmt, accent, ring);
@@ -2802,6 +2853,32 @@ static void pageVideo (const juce::File& outDir, const juce::File& vocal, const 
         for (int y = 0; y < VH; ++y) fwrite (bd.getLinePointer (y), 4, (size_t) VW, pipe);
     }
     pclose (pipe);
+    if (p3d)
+    {   // layout.json for Blender: editor px (1x), times in seconds from the take's start
+        auto rectVar = [] (juce::Rectangle<int> r) { juce::Array<juce::var> a { r.getX(), r.getY(), r.getWidth(), r.getHeight() }; return juce::var (a); };
+        juce::Array<juce::var> parts;
+        for (auto& [key, pv] : partSeen)
+        {
+            if (pv.from >= 0.0) pv.spans.add (juce::var (juce::Array<juce::var> { pv.from, seconds }));
+            juce::DynamicObject::Ptr o = new juce::DynamicObject();
+            o->setProperty ("kind", pv.kind); o->setProperty ("name", pv.name); o->setProperty ("rect", rectVar (pv.rect));
+            o->setProperty ("vis", pv.spans);   // [t0, t1] spans it's on screen (tabs swap the controls)
+            parts.add (juce::var (o.get()));
+        }
+        juce::Array<juce::var> clicks, caps;
+        for (auto& e : ev)
+        {
+            if (e.at) { juce::DynamicObject::Ptr o = new juce::DynamicObject(); auto pt = e.at(); o->setProperty ("t", e.t); o->setProperty ("x", pt.x); o->setProperty ("y", pt.y); clicks.add (juce::var (o.get())); }
+            if (e.caption.isNotEmpty()) { juce::DynamicObject::Ptr o = new juce::DynamicObject(); o->setProperty ("t", e.t); o->setProperty ("text", e.caption); caps.add (juce::var (o.get())); }
+        }
+        juce::DynamicObject::Ptr L = new juce::DynamicObject();
+        L->setProperty ("editor", juce::Array<juce::var> { ed->getWidth(), ed->getHeight() });
+        L->setProperty ("scale", sc); L->setProperty ("fps", fps); L->setProperty ("seconds", seconds); L->setProperty ("bpm", bpm);
+        L->setProperty ("bar", bar); L->setProperty ("stopAt", dragOutAt + 2.4);
+        L->setProperty ("covered", covered);   // [t0, t1, x, y, w, h]: the style list open over the faceplate
+        L->setProperty ("parts", parts); L->setProperty ("clicks", clicks); L->setProperty ("captions", caps);
+        dir.getChildFile ("layout.json").replaceWithText (juce::JSON::toString (juce::var (L.get())));
+    }
     {
         auto wav = dir.getChildFile ("audio.wav");
         wav.deleteFile();
@@ -2852,6 +2929,13 @@ int main (int argc, char** argv)
     {
         pageVideo (juce::File (juce::String (argv[2])), argc > 3 ? juce::File (juce::String (argv[3])) : juce::File (vocalPath (0)),
                    argc > 4 ? juce::String (argv[4]) : juce::String (vocalFiles[0]), argc > 5 ? juce::String (argv[5]).getDoubleValue() : 128.0);
+        return failures == 0 ? 0 : 1;
+    }
+    // the same take as faceplate frames for the 3D promo (Blender):  AutoChopTest promo3d <outdir> [vocal file] [name] [vocal BPM]
+    if (argc > 2 && juce::String (argv[1]) == "promo3d")
+    {
+        pageVideo (juce::File (juce::String (argv[2])), argc > 3 ? juce::File (juce::String (argv[3])) : juce::File (vocalPath (0)),
+                   argc > 4 ? juce::String (argv[4]) : juce::String (vocalFiles[0]), argc > 5 ? juce::String (argv[5]).getDoubleValue() : 128.0, true);
         return failures == 0 ? 0 : 1;
     }
     if (argc > 1 && juce::String (argv[1]) == "sync") { syncTests(); return failures == 0 ? 0 : 1; }
