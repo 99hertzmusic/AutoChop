@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "KeyShift.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <cmath>
 
@@ -47,6 +48,7 @@ AutoChopAudioProcessor::AutoChopAudioProcessor()
     pRandom = apvts.getRawParameterValue ("random"); pKeys = apvts.getRawParameterValue ("keys");
     pKeyPlay = apvts.getRawParameterValue ("keyPlay"); pKeyChoke = apvts.getRawParameterValue ("keyChoke");
     pSpeed = apvts.getRawParameterValue ("speed"); pKeepPitch = apvts.getRawParameterValue ("keepPitch");
+    pTrackKey = apvts.getRawParameterValue ("trackKey"); pVocalKey = apvts.getRawParameterValue ("vocalKey"); pKeyNudge = apvts.getRawParameterValue ("keyNudge");
     apvts.addParameterListener ("size", this);
     apvts.addParameterListener ("style", this);
     apvts.addParameterListener ("bars", this);
@@ -120,6 +122,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     // 1.6 (appended): SPEED of the vocal before it's chopped. Sessions from before 1.6 have neither, so they open at 1x.
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "speed", 6 }, "Speed", StringArray { "1/2x", "1x", "1.5x", "2x" }, ac::speedNormalIdx));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "keepPitch", 6 }, "Keep Pitch", false));
+    // 1.7 (appended): TRACK KEY. Off + the 24 keys; the vocal's key (AUTO = detected, or set by hand); and the
+    // -/+ semitone keys on top. The whole vocal is pitched (same length, formants kept) in the background.
+    {
+        StringArray keys;
+        for (int k = 0; k < ac::numKeys; ++k) keys.add (ac::keyName (k));
+        StringArray track { "Off" }, vocal { "Auto" };
+        track.addArray (keys); vocal.addArray (keys);
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { "trackKey", 7 }, "Track Key", track, 0));
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { "vocalKey", 7 }, "Vocal Key", vocal, 0));
+        l.add (std::make_unique<AudioParameterInt> (ParameterID { "keyNudge", 7 }, "Key Shift By Hand", -12, 12, 0,
+                   AudioParameterIntAttributes().withLabel ("st")
+                       .withStringFromValueFunction ([] (int v, int) { return (v > 0 ? "+" : "") + String (v); })));
+    }
     return l;
 }
 
@@ -396,6 +411,7 @@ void AutoChopAudioProcessor::publish (ac::Snapshot::Ptr s)
         garbage.add (s);
         if (s->source != nullptr) dataGarbage.addIfNotAlreadyThere (s->source);
         if (s->original != nullptr) dataGarbage.addIfNotAlreadyThere (s->original);
+        if (s->unshifted != nullptr) dataGarbage.addIfNotAlreadyThere (s->unshifted);
         if (s->stretched != nullptr) dataGarbage.addIfNotAlreadyThere (s->stretched);
         for (auto& v : s->variants) if (v.data != nullptr) dataGarbage.addIfNotAlreadyThere (v.data);
     }
@@ -721,6 +737,7 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
             auto s = copyCurrent();
             s->speed = spd; s->keepPitch = kp;
             s->source = makeSpeedSource (s->original, spd, kp);
+            s->unshifted = nullptr; s->keySemis = 0;   // 1.7: the background thread pitches the new one into the TRACK KEY
             s->stretched = nullptr; s->stretchedBpm = 0.0; s->variants.clear();   // made from the old source
             auto sl = speedSlices (*s, size, -1);
             if (sl.empty()) return;
@@ -960,9 +977,83 @@ bool AutoChopAudioProcessor::ensureStretched (double hostBpm)
 
 void AutoChopAudioProcessor::runStretch()
 {
+    ensureKeyShift();   // 1.7: first, so the stretch below is made from the vocal in the right key
     const double bpm = stretchRequest.load();
     if (bpm > 0.0) ensureStretched (bpm);
     ensureVariants();
+}
+
+// ── 1.7 TRACK KEY ─────────────────────────────────────────────────────────────
+int AutoChopAudioProcessor::vocalKeyNow (const ac::Snapshot& s) const
+{
+    const int byHand = vocalKeyParam();
+    const int k = byHand >= 0 ? juce::jmin (byHand, ac::numKeys - 1) : s.detectedKey;
+    if (k < 0) return -1;
+    // A tape-style SPEED moves the key too (2x = an octave: same key; 1.5x = a fifth up).
+    const int speedSemis = s.keepPitch || std::abs (s.speed - 1.0f) < 1.0e-4f ? 0 : (int) std::lround (12.0 * std::log2 ((double) s.speed));
+    return ac::keyTransposed (k, speedSemis);
+}
+
+int AutoChopAudioProcessor::wantedKeyShift (const ac::Snapshot& s) const
+{
+    const int track = trackKeyParam();
+    const int match = track >= 0 ? ac::keyShift (vocalKeyNow (s), juce::jmin (track, ac::numKeys - 1)) : 0;
+    return juce::jlimit (-12, 12, match + keyNudgeParam());
+}
+
+bool AutoChopAudioProcessor::ensureKeyShift()
+{
+    auto c = getSnapshot();
+    if (c == nullptr || ! c->hasAudio()) return false;
+    // Find the key once per vocal (on the loaded audio, before SPEED). A key in the file name wins.
+    if (c->detectedKey == -2)
+    {
+        const auto& orig = c->original != nullptr ? c->original : (c->unshifted != nullptr ? c->unshifted : c->source);
+        const auto kr = ac::detectKey (orig->buf, orig->rate);
+        const int fromName = ac::keyFromFilename (c->name);
+        const juce::ScopedLock el (editLock);
+        auto now = getSnapshot();
+        if (now->original == c->original && now->detectedKey == -2)
+        {
+            auto s = copyCurrent();
+            s->detectedKey = fromName >= 0 ? fromName : kr.key;
+            s->keyFromName = fromName >= 0;
+            s->keyConfidence = fromName >= 0 ? 1.0f : kr.margin;   // lead over the next-best key with other notes
+            s->chroma = kr.chroma;
+            publish (s);
+        }
+        c = getSnapshot();
+        if (! c->hasAudio()) return false;
+    }
+    const int want = wantedKeyShift (*c);
+    if (c->keySemis == want) return true;
+    const auto base = c->unshifted != nullptr ? c->unshifted : c->source;
+    ac::AudioData::Ptr d = base;
+    if (want != 0)
+    {
+        d = new ac::AudioData();
+        d->rate = base->rate;
+        ac::pitchShiftKeepLength (base->buf, base->rate, want, d->buf);
+    }
+    // Rebuild the STRETCH copy from the new audio too, so playback never drops to varispeed in between.
+    ac::AudioData::Ptr st;
+    if (c->stretched != nullptr && c->stretchedBpm > 0.0)
+    {
+        st = new ac::AudioData();
+        st->rate = d->rate;
+        ac::stretch (d->buf, d->rate, c->loopBpm / c->stretchedBpm, st->buf);
+    }
+    const juce::ScopedLock el (editLock);
+    auto now = getSnapshot();
+    if (now->source != c->source || now->unshifted != c->unshifted || std::abs (now->loopBpm - c->loopBpm) > 1.0e-9) return false;   // changed meanwhile: next poll
+    auto s = copyCurrent();
+    s->unshifted = want != 0 ? base : nullptr;
+    s->source = d;
+    s->keySemis = want;
+    s->stretched = st; s->stretchedBpm = st != nullptr ? c->stretchedBpm : 0.0;
+    s->variants.clear();   // FORMANT copies were made from the old audio
+    publish (s);
+    return wantedKeyShift (*s) == want;
 }
 
 bool AutoChopAudioProcessor::ensureVariants()
@@ -1017,6 +1108,8 @@ juce::File AutoChopAudioProcessor::exportSlices (juce::String& error, const juce
     auto s = getSnapshot();
     if (! unlocked.load()) { error = "START YOUR TRIAL TO EXPORT"; return {}; }
     if (! s->hasAudio()) { error = "LOAD A VOCAL FIRST"; return {}; }
+    if (! ensureKeyShift()) ensureKeyShift();   // 1.7: the slices in the TRACK KEY
+    s = getSnapshot();
     const auto vocal = juce::File::createLegalFileName (s->name.isNotEmpty() ? juce::File::createFileWithoutCheckingPath ("/" + s->name).getFileNameWithoutExtension() : juce::String ("Vocal"));
     auto root = baseFolder != juce::File() ? baseFolder
                                           : juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("99Hertz").getChildFile ("AutoChop").getChildFile ("Slices");
@@ -1053,6 +1146,7 @@ bool AutoChopAudioProcessor::render (juce::AudioBuffer<float>& out, double rate,
 {
     if (! ac::gate::audioAllowed (unlocked.load())) return false;
     auto p = readParams();
+    if (! ensureKeyShift()) ensureKeyShift();   // 1.7: export in the TRACK KEY (twice: a vocal loaded just now is first analysed)
     if (p.sync == ac::syncStretch) ensureStretched (bpm);
     auto s = getSnapshot();
     if (! s->hasAudio() || s->pattern.events.empty()) return false;

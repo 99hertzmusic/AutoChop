@@ -160,6 +160,15 @@ public:
     // 1.4 EXPORT SLICES: every slice as its own WAV in Music/99Hertz/AutoChop/Slices/<vocal>/ (returns the folder).
     juce::File exportSlices (juce::String& error, const juce::File& baseFolder = {});
     int keysMode() const { return juce::jlimit (0, ac::numKeysModes - 1, (int) pKeys->load()); }
+    // 1.7 TRACK KEY: finds the vocal's key (once per vocal) and pitches the whole vocal into the track's key
+    // (background thread; render / export / tests call it directly). True when the source matches the settings.
+    bool ensureKeyShift();
+    int trackKeyParam() const { return (int) std::lround (pTrackKey->load()) - 1; }    // -1 = OFF
+    int vocalKeyParam() const { return (int) std::lround (pVocalKey->load()) - 1; }    // -1 = AUTO (detected)
+    int keyNudgeParam() const { return (int) std::lround (pKeyNudge->load()); }
+    // The vocal's key as it plays before the shift (your pick, else the detected one, plus a tape-style SPEED). -1 unknown.
+    int vocalKeyNow (const ac::Snapshot& s) const;
+    int wantedKeyShift (const ac::Snapshot& s) const;   // TRACK KEY match + the -/+ keys, -12..+12
 private:
 
     std::atomic<float>* pStyle = nullptr; std::atomic<float>* pBars = nullptr; std::atomic<float>* pPitch = nullptr;
@@ -171,6 +180,7 @@ private:
     std::atomic<float>* pFillType = nullptr; std::atomic<float>* pFillEvery = nullptr; std::atomic<float>* pFillLen = nullptr;
     std::atomic<float>* pRandom = nullptr; std::atomic<float>* pKeys = nullptr; std::atomic<float>* pKeyPlay = nullptr; std::atomic<float>* pKeyChoke = nullptr;
     std::atomic<float>* pSpeed = nullptr; std::atomic<float>* pKeepPitch = nullptr;   // 1.6
+    std::atomic<float>* pTrackKey = nullptr; std::atomic<float>* pVocalKey = nullptr; std::atomic<float>* pKeyNudge = nullptr;   // 1.7
     struct KeyEvent { int at, note; float velocity; bool on; };
     std::array<KeyEvent, 128> keyEvents {};
     int sizeParam() const { return juce::jlimit (0, ac::numSizes - 1, (int) pSize->load()); }

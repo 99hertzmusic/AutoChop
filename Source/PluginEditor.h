@@ -214,7 +214,7 @@ private:
     };
     Knob& addKnob (const juce::String& id, const juce::String& label, int tab = 0);
     // 1.4: the bottom-left panel has tabs, so the main view stays as it was.
-    enum Tab { tabSound = 0, tabPitch, tabVary, tabKeys, numTabs };
+    enum Tab { tabSound = 0, tabPitch, tabVary, tabKeys, tabKey, numTabs };   // 1.7: TRACK KEY appended
     void showTab (int t);
     int tab = tabSound;
     juce::OwnedArray<juce::TextButton> tabButtons;
@@ -222,6 +222,13 @@ private:
     std::unique_ptr<SegmentControl> speedKeys;   // 1.6
     std::unique_ptr<SegmentControl> fillTypeKeys, fillEveryKeys, fillLenKeys, keysModeKeys, keyPlayKeys;
     void exportSliceWavs();
+    // 1.7 TRACK KEY: the vocal's key (AUTO or set by hand), the track's key, the shift, -/+ by hand.
+    juce::TextButton vocalKeyButton, trackKeyButton, keyDownButton { "-" }, keyUpButton { "+" };
+    void showKeyMenu (bool track);
+    void setKeyParam (const char* id, int index);
+    void paintKeyTab (juce::Graphics&);
+    juce::Rectangle<int> keyShiftScreen, keyStrip;
+    float shownShift = 0.0f;   // the note strip slides to the shift that is playing
     Knob* knob (const juce::String& id);
     void renderBackground();
     void updateLicence();

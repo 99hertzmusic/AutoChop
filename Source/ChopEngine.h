@@ -35,6 +35,14 @@ struct Snapshot : juce::ReferenceCountedObject
     // buffer it was made from (base = the stretch tempo, or 0 for the original). Made in the background.
     struct Variant { int key = 0; double base = 0.0; float shift = 0.0f; AudioData::Ptr data; };
     std::vector<Variant> variants;
+    // 1.7 TRACK KEY: `source` pitched by keySemis (same length, formants kept); `unshifted` is what it was made
+    // from (null = source isn't shifted). The key is found on `original` in the background (-2 = not yet, -1 = none).
+    AudioData::Ptr unshifted;
+    int keySemis = 0;
+    int detectedKey = -2;
+    bool keyFromName = false;           // the file name said the key (Splice-style "_Amin"), so no guessing
+    float keyConfidence = 0.0f;         // the found key's lead over the next-best key with other notes (1 = from the name)
+    std::array<float, 12> chroma {};    // how much of each note the vocal sings (C..B), for the screen
     double loopBpm = 120.0, detectedBpm = 0.0;
     int loopBeats = 4;
     float norm = 1.0f;                  // playback gain: loudest peak at -5 dBFS

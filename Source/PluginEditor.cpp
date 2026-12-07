@@ -1,5 +1,6 @@
 // AutoChop – UI (99Hertz hardware look: brushed panel, knurled dials, lit keys, LED screens)
 #include "PluginEditor.h"
+#include "KeyShift.h"
 #include "BinaryData.h"
 #include "PromiseDrop.h"
 #include <cmath>
@@ -274,6 +275,75 @@ public:
         g.setFont (Fonts::silkSemi (fs, fs < 13.0f ? 0.08f : 0.14f));
         g.setColour (on ? juce::Colour (0xfff2f2ef) : Pal::silkMid.withAlpha (b.isEnabled() ? 1.0f : 0.5f));
         g.drawFittedText (b.getButtonText(), textR.toNearestInt(), juce::Justification::centred, 1, 0.85f);
+    }
+
+    // ── menus (1.7: AutoDrums' Look.h menu style, in AutoChop pink): dark panel, condensed type, lit lamp = current ──
+    juce::Font getPopupMenuFont() override { return Fonts::silkSemi (16.0f, 0.06f); }
+    int getPopupMenuBorderSize() override { return 6; }
+    void drawPopupMenuBackground (juce::Graphics& g, int w, int h) override
+    {
+        g.fillAll (Pal::panelBot);
+        g.setColour (Pal::lampOff);
+        g.drawRect (0, 0, w, h, 1);
+    }
+    void getIdealPopupMenuItemSize (const juce::String& text, bool isSeparator, int, int& idealW, int& idealH) override
+    {
+        if (isSeparator) { idealW = 50; idealH = 9; return; }
+        idealH = 28;
+        idealW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (getPopupMenuFont(), text)) + 60;
+    }
+    void drawPopupMenuSectionHeader (juce::Graphics& g, const juce::Rectangle<int>& area, const juce::String& name) override
+    {
+        g.setFont (Fonts::silkBold (12.5f, 0.22f));
+        g.setColour (Pal::silkLo);
+        g.drawFittedText (name.toUpperCase(), area.withTrimmedLeft (14).withTrimmedBottom (3), juce::Justification::bottomLeft, 1);
+    }
+    void drawPopupMenuItem (juce::Graphics& g, const juce::Rectangle<int>& area, bool isSeparator, bool isActive, bool isHighlighted,
+                            bool isTicked, bool hasSubMenu, const juce::String& text, const juce::String& shortcut,
+                            const juce::Drawable*, const juce::Colour* textColour) override
+    {
+        if (isSeparator)
+        {
+            g.setColour (Pal::lampOff);
+            g.fillRect (area.reduced (10, 0).withHeight (1).withCentre (area.getCentre()));
+            return;
+        }
+        auto r = area.toFloat().reduced (4.0f, 1.0f);
+        const bool hot = isHighlighted && isActive;
+        if (hot)
+        {
+            g.setColour (Pal::accent.withAlpha (0.13f));
+            g.fillRoundedRectangle (r, 4.0f);
+            g.setColour (Pal::accent.withAlpha (0.8f));
+            g.fillRoundedRectangle (r.withWidth (3.0f), 1.5f);
+        }
+        if (isTicked)   // the current one: a lit lamp
+        {
+            const auto c = juce::Point<float> (r.getX() + 13.0f, r.getCentreY());
+            g.setColour (Pal::accent.withAlpha (0.3f)); g.fillEllipse (c.x - 5.0f, c.y - 5.0f, 10.0f, 10.0f);
+            g.setColour (Pal::accent);                  g.fillEllipse (c.x - 3.0f, c.y - 3.0f, 6.0f, 6.0f);
+        }
+        juce::Colour col = ! isActive ? Pal::silkLo.withAlpha (0.55f)
+                         : hot ? Pal::silk
+                         : isTicked ? Pal::accent
+                         : (textColour != nullptr ? *textColour : Pal::silkMid);
+        g.setColour (col);
+        g.setFont (getPopupMenuFont());
+        auto t = r.withTrimmedLeft (26.0f).withTrimmedRight (hasSubMenu ? 22.0f : 10.0f);
+        g.drawFittedText (text, t.toNearestInt(), juce::Justification::centredLeft, 1, 0.85f);
+        if (shortcut.isNotEmpty())
+        {
+            g.setColour (Pal::silkLo);
+            g.drawText (shortcut, t, juce::Justification::centredRight);
+        }
+        if (hasSubMenu)
+        {
+            const float x = r.getRight() - 14.0f, y = r.getCentreY();
+            juce::Path chev;
+            chev.startNewSubPath (x - 2.5f, y - 4.5f); chev.lineTo (x + 2.0f, y); chev.lineTo (x - 2.5f, y + 4.5f);
+            g.setColour (hot ? Pal::accent : Pal::silkLo);
+            g.strokePath (chev, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
     }
 
 private:
@@ -667,6 +737,7 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
             {
                 const int smp = sampleAt (e.position.x);
                 juce::PopupMenu m;
+                m.setLookAndFeel (&getLookAndFeel());
                 m.addItem (1, "Add a slice line here");
                 m.addItem (2, "Back to auto slices");
                 m.addItem (3, "Undo", proc.canUndo());
@@ -688,6 +759,7 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
                 const bool locked = s->pattern.events[(size_t) idx].locked;
                 selectedTick = s->pattern.events[(size_t) idx].tick;
                 juce::PopupMenu m;
+                m.setLookAndFeel (&getLookAndFeel());
                 m.addItem (1, "Change its slice, pitch, length...");
                 m.addItem (2, locked ? "Unlock" : "Lock (CHOP / SLICES / RHYTHM leave it alone)");
                 m.addSeparator();
@@ -1147,6 +1219,7 @@ void StyleBrowser::rhythmMenu (int i)
 {
     if (i < 0 || i >= rhythms.size()) return;
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     m.addItem (1, "Use this rhythm");
     m.addItem (2, "Rename...");
     m.addItem (3, "Delete");
@@ -1275,6 +1348,7 @@ void StyleBrowser::mouseDown (const juce::MouseEvent& e)
     else if (h == moreItem)
     {
         juce::PopupMenu m;
+        m.setLookAndFeel (&getLookAndFeel());
         for (int i = 0; i < rhythms.size(); ++i) m.addItem (i + 1, rhythms[i].getFileNameWithoutExtension());
         juce::Component::SafePointer<StyleBrowser> safe (this);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe] (int r) { if (safe != nullptr && r > 0) safe->loadRhythm (r - 1); });
@@ -1555,7 +1629,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     addKnob ("mix", "MIX");
     addKnob ("move", "MOVE").slider.setTooltip ("Stutter movement: pans and fades the repeats (shape above)");
     // ── 1.4 tabs: PITCH / VARY / KEYS ──
-    for (auto* name : { "SOUND", "PITCH+SPEED", "VARY", "KEYS" })
+    for (auto* name : { "SOUND", "PITCH+SPEED", "VARY", "KEYS", "TRACK KEY" })
     {
         auto* b = tabButtons.add (new juce::TextButton (name));
         b->getProperties().set ("pill", true);
@@ -1595,6 +1669,16 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
         sc->onBeforePick = [this] { proc.pushUndoNow(); };
         addChildComponent (sc);
     }
+    // 1.7 TRACK KEY: every action is a key on the panel (menus open from the two key buttons).
+    vocalKeyButton.setTooltip ("The vocal's key: found when it loads. Click to set it yourself");
+    trackKeyButton.setTooltip ("Your track's key: the whole vocal moves (up to 6 semitones) to fit it");
+    keyDownButton.setTooltip ("Whole vocal down a semitone");
+    keyUpButton.setTooltip ("Whole vocal up a semitone");
+    vocalKeyButton.onClick = [this] { showKeyMenu (false); };
+    trackKeyButton.onClick = [this] { showKeyMenu (true); };
+    keyDownButton.onClick = [this] { proc.pushUndoNow(); setKeyParam ("keyNudge", juce::jlimit (-12, 12, proc.keyNudgeParam() - 1)); };
+    keyUpButton.onClick = [this] { proc.pushUndoNow(); setKeyParam ("keyNudge", juce::jlimit (-12, 12, proc.keyNudgeParam() + 1)); };
+    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton }) addChildComponent (b);
     sliceWavsButton.setButtonText ("SAVE SLICES");
     sliceWavsButton.setTooltip ("Saves every slice as its own WAV in Music/99Hertz/AutoChop/Slices and shows the folder");
     sliceWavsButton.onClick = [this] { exportSliceWavs(); };
@@ -1700,6 +1784,13 @@ void AutoChopAudioProcessorEditor::resized()
     keyPlayKeys->setBounds (x0 + 356, 522, 200, 42);
     chokeKey.setBounds (x0 + 572, 522, 100, 42);
     sliceWavsButton.setBounds (x0, 590, 160, 42);
+    // TRACK KEY: VOCAL KEY > TRACK KEY = SHIFT, - / + by hand; the note strip under them
+    vocalKeyButton.setBounds (x0, 522, 150, 42);
+    trackKeyButton.setBounds (x0 + 190, 522, 150, 42);
+    keyShiftScreen = { x0 + 380, 522, 150, 42 };
+    keyDownButton.setBounds (x0 + 556, 522, 56, 42);
+    keyUpButton.setBounds (x0 + 620, 522, 56, 42);
+    keyStrip = { x0, 586, 676, 56 };
     showTab (tab);
 
     // ── Bottom right: EXPORT ──
@@ -1831,6 +1922,7 @@ void AutoChopAudioProcessorEditor::showTab (int t)
     speedKeys->setVisible (! panelOpen && tab == tabPitch);
     keepPitchKey.setVisible (! panelOpen && tab == tabPitch);
     sliceWavsButton.setVisible (! panelOpen && tab == tabKeys);
+    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton }) b->setVisible (! panelOpen && tab == tabKey);
     for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
     for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
     repaintDesign (secSound.expanded (4));
@@ -1867,6 +1959,7 @@ void AutoChopAudioProcessorEditor::closeChop()
 void AutoChopAudioProcessorEditor::showMoveMenu()
 {
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     m.addSectionHeader ("MOVE SHAPE (HOW THE REPEATS MOVE)");
     const int cur = (int) proc.apvts.getRawParameterValue ("moveShape")->load();
     for (int i = 0; i < ac::numMoveShapes; ++i)
@@ -1879,6 +1972,59 @@ void AutoChopAudioProcessorEditor::showMoveMenu()
         auto* prm = safe->proc.apvts.getParameter ("moveShape");
         prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (r - 1))); prm->endChangeGesture();
         safe->timerCallback();
+    });
+}
+
+void AutoChopAudioProcessorEditor::setKeyParam (const char* id, int index)
+{
+    auto* prm = proc.apvts.getParameter (id);
+    prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) index)); prm->endChangeGesture();
+    timerCallback();
+}
+
+// 1.7: the VOCAL KEY / TRACK KEY menus: AUTO or OFF, then MAJOR | MINOR in two columns. In the TRACK KEY menu
+// each key shows the shift it gives this vocal.
+void AutoChopAudioProcessorEditor::showKeyMenu (bool track)
+{
+    const auto s = proc.getSnapshot();
+    const int vocal = proc.vocalKeyNow (*s);
+    const int cur = track ? proc.trackKeyParam() : proc.vocalKeyParam();
+    auto shiftText = [] (int st) { return st == 0 ? juce::String ("0 ST") : (st > 0 ? "+" : "") + juce::String (st) + " ST"; };
+    juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
+    m.addSectionHeader (track ? "TRACK KEY" : "VOCAL KEY");
+    {
+        juce::PopupMenu::Item it (track ? juce::String ("OFF") : juce::String ("AUTO"));
+        it.itemID = 1; it.isTicked = cur < 0;
+        if (! track) it.shortcutKeyDescription = s->detectedKey >= 0 ? ac::keyName (s->detectedKey) : (s->hasAudio() ? juce::String ("NOT FOUND") : juce::String());
+        m.addItem (it);
+    }
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        if (mode == 1) m.addColumnBreak();
+        m.addSectionHeader (mode == 0 ? "MAJOR" : "MINOR");
+        for (int t = 0; t < 12; ++t)
+        {
+            const int k = mode * 12 + t;
+            juce::PopupMenu::Item it (ac::keyName (k));
+            it.itemID = k + 2; it.isTicked = cur == k;
+            if (track && vocal >= 0) it.shortcutKeyDescription = shiftText (ac::keyShift (vocal, k));
+            m.addItem (it);
+        }
+    }
+    juce::Component::SafePointer<AutoChopAudioProcessorEditor> safe (this);
+    auto* target = track ? &trackKeyButton : &vocalKeyButton;
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [safe, track] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        safe->proc.pushUndoNow();
+        safe->setKeyParam (track ? "trackKey" : "vocalKey", r - 1);
+        const auto snap = safe->proc.getSnapshot();
+        if (track && r > 1 && snap->hasAudio())
+        {
+            const int st = safe->proc.wantedKeyShift (*snap);
+            safe->flash ("TRACK KEY " + ac::keyName (r - 2) + ": VOCAL " + (st == 0 ? juce::String ("ALREADY IN KEY") : (st > 0 ? "+" : "") + juce::String (st) + " ST"));
+        }
     });
 }
 
@@ -1975,6 +2121,7 @@ void AutoChopAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
     auto s = proc.getSnapshot();
     if (! s->hasAudio()) return;
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     m.addSectionHeader ("LOOP TEMPO");
     m.addItem (1, "Double (" + juce::String (s->loopBpm * 2.0, 1) + " BPM)");
     m.addItem (2, "Half (" + juce::String (s->loopBpm * 0.5, 1) + " BPM)");
@@ -2045,6 +2192,20 @@ void AutoChopAudioProcessorEditor::timerCallback()
     if (chopPanel.isVisible()) chopPanel.refresh();
 
     const auto s = proc.getSnapshot();
+    {   // 1.7 TRACK KEY
+        const int vk = proc.vocalKeyNow (*s), tk = proc.trackKeyParam();
+        const auto vt = ! s->hasAudio() ? juce::String ("NO VOCAL") : s->detectedKey == -2 && proc.vocalKeyParam() < 0 ? juce::String ("LISTENING...") : (vk >= 0 ? ac::keyName (vk) : juce::String ("NOT FOUND"));
+        if (vocalKeyButton.getButtonText() != vt) vocalKeyButton.setButtonText (vt);
+        const auto tt = ac::keyName (tk);
+        if (trackKeyButton.getButtonText() != tt) trackKeyButton.setButtonText (tt);
+        trackKeyButton.getProperties().set ("lit", tk >= 0);
+        vocalKeyButton.getProperties().set ("lit", proc.vocalKeyParam() >= 0);
+        const int st = s->hasAudio() ? s->keySemis : proc.wantedKeyShift (*s);
+        const auto tabText = st == 0 ? juce::String ("TRACK KEY") : "KEY " + juce::String (st > 0 ? "+" : "") + juce::String (st) + " ST";
+        if (tabButtons[tabKey]->getButtonText() != tabText) tabButtons[tabKey]->setButtonText (tabText);
+        shownShift += ((float) st - shownShift) * 0.25f;   // the note strip slides to the new key
+        if (std::abs ((float) st - shownShift) < 0.01f) shownShift = (float) st;
+    }
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
     if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaintDesign (sizeFollow.getBounds().expanded (24)); }
@@ -2072,6 +2233,8 @@ void AutoChopAudioProcessorEditor::timerCallback()
     else if (has)
     {
         ledLabel = "LOOP  " + juce::String (s->loopBeats) + " BEATS";
+        if (const int vk = proc.vocalKeyNow (*s); vk >= 0)   // 1.7: the vocal's key (as it plays) on the main screen
+            ledLabel << "   " << ac::keyName (ac::keyTransposed (vk, s->keySemis));
         ledText = juce::File::createFileWithoutCheckingPath ("/" + s->name).getFileNameWithoutExtension().toUpperCase();
         ledRightLabel = "LOOP BPM";
         ledRightText = fmtBpm (s->loopBpm);
@@ -2092,6 +2255,98 @@ void AutoChopAudioProcessorEditor::timerCallback()
     dragTile.repaint();
     repaintDesign (ledArea.expanded (12));
     repaintDesign (secSound);
+}
+
+// 1.7 TRACK KEY tab: captions, the SHIFT screen and the note strip (what the vocal sings, sliding with the shift;
+// the lamps show the notes of the track's key).
+void AutoChopAudioProcessorEditor::paintKeyTab (juce::Graphics& g)
+{
+    const auto s = proc.getSnapshot();
+    const bool has = s->hasAudio();
+    auto cap = [&] (juce::Rectangle<int> b, const juce::String& t)
+    {
+        g.setFont (Fonts::silkMed (11.0f, 0.08f));
+        g.setColour (Pal::silkLo);
+        g.drawFittedText (t, b.getX() - 4, b.getBottom() + 4, b.getWidth() + 8, 14, juce::Justification::centred, 1, 0.8f);
+    };
+    const bool byHand = proc.vocalKeyParam() >= 0;
+    // (a found key with a small lead over a key a fifth away is right about half the time: say so)
+    cap (vocalKeyButton.getBounds(), byHand ? "VOCAL KEY (SET BY YOU)" : s->keyFromName ? "VOCAL KEY (FILE NAME)"
+                                   : s->detectedKey >= 0 && s->keyConfidence < 0.08f ? "VOCAL KEY (FOUND: CHECK IT)" : "VOCAL KEY (FOUND)");
+    cap (trackKeyButton.getBounds(), "TRACK KEY");
+    const int want = proc.wantedKeyShift (*s);
+    const bool busy = has && want != s->keySemis;
+    cap (keyShiftScreen, busy ? "SHIFTING..." : "WHOLE VOCAL");
+    const int nudge = proc.keyNudgeParam();
+    cap (keyDownButton.getBounds().getUnion (keyUpButton.getBounds()), nudge == 0 ? juce::String ("BY HAND") : "BY HAND " + juce::String (nudge > 0 ? "+" : "") + juce::String (nudge));
+
+    // > between the key buttons, = before the shift
+    g.setColour (Pal::silkLo);
+    {
+        const float y = (float) vocalKeyButton.getBounds().getCentreY() - 1.0f;
+        const float x1 = (float) vocalKeyButton.getRight() + 15.0f;
+        juce::Path a; a.startNewSubPath (x1, y - 7.0f); a.lineTo (x1 + 9.0f, y); a.lineTo (x1, y + 7.0f);
+        g.strokePath (a, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        const float x2 = (float) trackKeyButton.getRight() + 14.0f;
+        g.fillRect (x2, y - 4.0f, 12.0f, 2.0f); g.fillRect (x2, y + 2.0f, 12.0f, 2.0f);
+    }
+    // SHIFT screen
+    {
+        auto r = keyShiftScreen.toFloat();
+        drawScreen (g, r);
+        const int st = has ? s->keySemis : want;
+        const auto t = st == 0 ? juce::String ("0 ST") : (st > 0 ? "+" : "") + juce::String (st) + " ST";
+        g.setFont (Fonts::led (22.0f, 0.04f));
+        glowText (g, t, r, juce::Justification::centred, (busy ? Pal::accent.withAlpha (0.55f) : Pal::accent));
+    }
+    // Note strip
+    {
+        const auto R = keyStrip.toFloat();
+        const float cw = R.getWidth() / 12.0f;
+        const auto bars = R.withTrimmedBottom (16.0f);
+        const int track = proc.trackKeyParam();
+        const int vk = proc.vocalKeyNow (*s);
+        const int scaleKey = track >= 0 ? track : (vk >= 0 ? ac::keyTransposed (vk, s->keySemis) : -1);
+        const int root = scaleKey >= 0 ? ac::keyScaleRoot (scaleKey) : -1;
+        auto inScale = [root] (int pc) { if (root < 0) return false; const int d = ((pc - root) % 12 + 12) % 12; return d == 0 || d == 2 || d == 4 || d == 5 || d == 7 || d == 9 || d == 11; };
+        for (int pc = 0; pc < 12; ++pc)
+        {
+            auto c = juce::Rectangle<float> (R.getX() + pc * cw, bars.getY(), cw, bars.getHeight()).reduced (2.0f, 0.0f);
+            const bool lit = inScale (pc), tonic = scaleKey >= 0 && pc == ac::keyTonic (scaleKey);
+            g.setColour (Pal::screen);
+            g.fillRoundedRectangle (c, 3.0f);
+            g.setColour (lit ? Pal::accent.withAlpha (tonic ? 0.9f : 0.45f) : Pal::lampOff);
+            g.fillRoundedRectangle (c.withHeight (3.0f), 1.5f);
+            g.setFont (Fonts::silkSemi (12.0f, 0.08f));
+            g.setColour (lit ? (tonic ? Pal::accent : Pal::silk) : Pal::silkLo);
+            g.drawText (ac::noteName (pc), juce::Rectangle<float> (R.getX() + pc * cw, bars.getBottom() + 2.0f, cw, 14.0f), juce::Justification::centred, false);
+        }
+        if (has && s->detectedKey >= -1)
+        {
+            float mx = 0.0f;
+            for (auto v : s->chroma) mx = juce::jmax (mx, v);
+            const int speedSemis = s->keepPitch || std::abs (s->speed - 1.0f) < 1.0e-4f ? 0 : (int) std::lround (12.0 * std::log2 ((double) s->speed));
+            g.saveState();
+            g.reduceClipRegion (bars.toNearestInt());
+            for (int j = 0; j < 12 && mx > 0.0f; ++j)
+            {
+                const float v = s->chroma[(size_t) j] / mx;
+                if (v < 0.02f) continue;
+                float pos = std::fmod ((float) (j + speedSemis) + shownShift, 12.0f);
+                if (pos < 0.0f) pos += 12.0f;
+                const float h = (bars.getHeight() - 8.0f) * v;
+                for (float wrap : { 0.0f, -12.0f })   // a bar sliding off the right comes back on the left
+                {
+                    auto b = juce::Rectangle<float> (R.getX() + (pos + wrap) * cw + cw * 0.22f, bars.getBottom() - 2.0f - h, cw * 0.56f, h);
+                    g.setColour (Pal::accent.withAlpha (0.22f));
+                    g.fillRoundedRectangle (b.expanded (2.0f, 1.0f), 3.0f);
+                    g.setColour (Pal::accent.withAlpha (0.85f));
+                    g.fillRoundedRectangle (b, 2.0f);
+                }
+            }
+            g.restoreState();
+        }
+    }
 }
 
 void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
@@ -2174,6 +2429,7 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
             cap (fillsKey, "ON / OFF"); cap (*fillTypeKeys, "FILL"); cap (*fillEveryKeys, "EVERY (BARS)"); cap (*fillLenKeys, "LENGTH");
             help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP OR RISE AT THE END OF EVERY 4 OR 8 BARS.");
         }
+        if (tab == tabKey) paintKeyTab (g);
         if (tab == tabKeys)
         {
             cap (*keysModeKeys, "PLAY ON KEYBOARD"); cap (*keyPlayKeys, "KEY"); cap (chokeKey, "NEW KEY CUTS");

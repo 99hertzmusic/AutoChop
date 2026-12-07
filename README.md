@@ -10,6 +10,8 @@ AutoChop is an instrument plugin (VST3 and AU on macOS, VST3 on Windows) built w
 
 1.5: slice picks spread over the whole vocal (a different main slice per CHOP / SLICES, new slices in bars 3-4 and 7-8, RANDOM can reach any slice; older sessions keep their pattern and RANDOM), and a bigger, resizable window (80-160 %). `AutoChopTest variety <dir>` measures slice variety.
 
+1.7: TRACK KEY. AutoChop finds the vocal's key when it loads (a key in the file name wins) and pitches the whole vocal into your track's key by the smallest move (-6..+5 semitones, relative keys need none), keeping its length, timing and formants. `AutoChopKeyTest <outdir> [labelled-vocal-dir] [n]` tests it.
+
 Copyright (c) 2026 99 Hertz Limited
 
 ## Licence
