@@ -1150,7 +1150,18 @@ void ChopDisplay::paint (juce::Graphics& g)
         const float dim = proc.uiGateOpen.load() || ! proc.uiPlaying.load() ? 1.0f : 0.4f;   // 1.8: PLAY off / no note held = silent
         g.setColour (Pal::accent.withAlpha ((now ? 0.95f : 0.25f + 0.45f * e.level / 100.0f) * dim));
         g.fillRoundedRectangle (r, 2.0f);
-        if (e.roll != ac::rollOff)   // per-chop REPEAT: tick marks at the repeat rate
+        if (e.roll == ac::rollRamp)   // 1.8.1 RAMP: a mark at every re-trigger (they spread out as it slows)
+        {
+            g.setColour (Pal::screen.withAlpha (0.8f));
+            const int n = ac::repeatCount (e);
+            const float tickW = laneA.getWidth() / (float) pat.lengthTicks();
+            for (int k = 1; k < n; ++k)
+            {
+                const float x = r.getX() + (float) ac::repeatAt (e, k) * tickW;
+                if (x < r.getRight() - 1.0f) g.fillRect (x, r.getBottom() - 6.0f, 1.0f, 6.0f);
+            }
+        }
+        else if (e.roll != ac::rollOff)   // per-chop REPEAT: tick marks at the repeat rate
         {
             g.setColour (Pal::screen.withAlpha (0.8f));
             const float stepW = (float) ac::rollTicks (e.roll) / (float) pat.lengthTicks() * laneA.getWidth();
@@ -1525,6 +1536,16 @@ ChopPanel::ChopPanel (AutoChopAudioProcessor& p, ChopDisplay& d) : proc (p), dis
     sylButton.onClick = [this] { if (! refreshing) { proc.setChopsWord (display.selectedIndices(), false); refresh(); } };
     wordButton.onClick = [this] { if (! refreshing) { proc.setChopsWord (display.selectedIndices(), true); refresh(); } };
     for (auto* b : { &sylButton, &wordButton }) { b->setClickingTogglesState (false); addChildComponent (b); }
+    // 1.8.1 RAMP: direction + level rise (every selected chop)
+    rampSlowButton.setTooltip ("The repeats start fast and slow down (the tech house vocal fill)");
+    rampFastButton.setTooltip ("The repeats start slow and speed up");
+    rampDbDown.setTooltip ("Less level rise across the ramp");
+    rampDbUp.setTooltip ("More level rise across the ramp");
+    rampSlowButton.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { const int a = juce::jmin (e.rampFrom, e.rampTo), b = juce::jmax (e.rampFrom, e.rampTo); e.rampFrom = a; e.rampTo = b; }); };
+    rampFastButton.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { const int a = juce::jmax (e.rampFrom, e.rampTo), b = juce::jmin (e.rampFrom, e.rampTo); e.rampFrom = a; e.rampTo = b; }); };
+    rampDbDown.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { e.rampDb = juce::jmax (-ac::rampDbMax, e.rampDb - 1); }); };
+    rampDbUp.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { e.rampDb = juce::jmin (ac::rampDbMax, e.rampDb + 1); }); };
+    for (auto* b : { &rampSlowButton, &rampFastButton, &rampDbDown, &rampDbUp }) { b->setClickingTogglesState (false); addChildComponent (b); }
     backButton.getProperties().set ("lit", true);
     backButton.onClick = [this] { if (onClose) onClose(); };
     for (int r = 0; r < ac::numRolls; ++r)
@@ -1606,6 +1627,11 @@ void ChopPanel::refresh()
     sylButton.setVisible (s->mixed()); wordButton.setVisible (s->mixed());
     sylButton.setToggleState (! word, juce::dontSendNotification);
     wordButton.setToggleState (word, juce::dontSendNotification);
+    const bool ramp = e.roll == ac::rollRamp;
+    for (auto* b : { &rampSlowButton, &rampFastButton, &rampDbDown, &rampDbUp }) b->setVisible (ramp);
+    rampSlowButton.setToggleState (ramp && e.rampFrom <= e.rampTo, juce::dontSendNotification);
+    rampFastButton.setToggleState (ramp && e.rampFrom > e.rampTo, juce::dontSendNotification);
+    rampDbText = (e.rampDb > 0 ? "+" : "") + juce::String (e.rampDb) + " DB";
     repaint();
 }
 
@@ -1622,7 +1648,12 @@ void ChopPanel::resized()
     wordButton.setBounds (x + 64 + (w - 64) / 2 + 3, 150, w - 64 - (w - 64) / 2 - 3, 32);
     reverseButton.setBounds (x, 34, w / 2 - 3, 40);
     removeButton.setBounds (x + w / 2 + 3, 34, w - w / 2 - 3, 40);
-    const int kw = (w - 3 * 4) / ac::numRolls;
+    // RAMP row under the dials (left): RAMP  [SLOWS DOWN] [SPEEDS UP]   RISE [-] +7 DB [+]
+    rampSlowButton.setBounds (52, 150, 112, 32);
+    rampFastButton.setBounds (170, 150, 104, 32);
+    rampDbDown.setBounds (330, 150, 34, 32);
+    rampDbUp.setBounds (436, 150, 34, 32);
+    const int kw = (w - (ac::numRolls - 1) * 4) / ac::numRolls;
     for (int r = 0; r < repeatKeys.size(); ++r) repeatKeys[r]->setBounds (x + r * (kw + 4), 104, r == ac::numRolls - 1 ? w - r * (kw + 4) : kw, 36);
 }
 
@@ -1654,6 +1685,14 @@ void ChopPanel::paint (juce::Graphics& g)
     const auto rk = repeatKeys[0]->getBounds();
     g.drawText ("REPEAT", rk.getX(), rk.getY() - 20, 200, 16, juce::Justification::centredLeft);
     if (sylButton.isVisible()) g.drawText ("PLAYS", rk.getX(), sylButton.getY(), 60, sylButton.getHeight(), juce::Justification::centredLeft);
+    if (rampSlowButton.isVisible())
+    {
+        g.drawText ("RAMP", 0, rampSlowButton.getY(), 50, rampSlowButton.getHeight(), juce::Justification::centredLeft);
+        g.drawText ("RISE", rampFastButton.getRight() + 10, rampSlowButton.getY(), 44, rampSlowButton.getHeight(), juce::Justification::centredLeft);
+        g.setFont (Fonts::led (13.0f, 0.04f));
+        g.setColour (Pal::accent);
+        g.drawText (rampDbText, rampDbDown.getRight(), rampDbDown.getY(), rampDbUp.getX() - rampDbDown.getRight(), rampDbDown.getHeight(), juce::Justification::centred);
+    }
 }
 
 // ── Editor ────────────────────────────────────────────────────────────────────
@@ -1802,7 +1841,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
             auto* prm = proc.apvts.getParameter (id);
             prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValue() > 0.5f ? 0.0f : 1.0f); prm->endChangeGesture();
         };
-    fillTypeKeys = std::make_unique<SegmentControl> (P (p, "fillType"), juce::StringArray { "AUTO", "ROLL", "REV", "TAPE", "DROP", "RISE" });
+    fillTypeKeys = std::make_unique<SegmentControl> (P (p, "fillType"), juce::StringArray { "AUTO", "ROLL", "REV", "TAPE", "DROP", "RISE", "RAMP" });
     fillEveryKeys = std::make_unique<SegmentControl> (P (p, "fillEvery"), juce::StringArray { "4", "8" });
     fillLenKeys = std::make_unique<SegmentControl> (P (p, "fillLen"), juce::StringArray { "HALF", "BAR" });
     keysModeKeys = std::make_unique<SegmentControl> (P (p, "keys"), juce::StringArray { "OFF", "KEYS", "KEYS+PATTERN", "ON NOTES" });
@@ -1836,6 +1875,15 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     sliceWavsButton.setTooltip ("Saves every slice as its own WAV in Music/99Hertz/AutoChop/Slices and shows the folder");
     sliceWavsButton.onClick = [this] { exportSliceWavs(); };
     addAndMakeVisible (sliceWavsButton);
+    // 1.8.1 STUTTER FILL: one key builds the tech house vocal fill (4 bars) from the loaded vocal; UNDO takes it back.
+    stutterFillButton.setTooltip ("A new 4-bar pattern: the first strong word re-triggers faster-to-slower, then plays whole into the echo");
+    stutterFillButton.onClick = [this]
+    {
+        if (! proc.unlocked.load()) { openPro ("START YOUR FREE TRIAL TO CHOP"); return; }
+        if (! proc.stutterFill (true)) { flash ("LOAD A VOCAL FIRST", true); return; }
+        flash ("STUTTER FILL: CLICK THE FIRST CHOP FOR SLOWS DOWN / SPEEDS UP");
+    };
+    addAndMakeVisible (stutterFillButton);
 
     addChildComponent (proPanel);   // last, so it sits on top
     setResizable (true, true);
@@ -1933,6 +1981,7 @@ void AutoChopAudioProcessorEditor::resized()
     fillTypeKeys->setBounds (x0 + 100, 522, 380, 42);
     fillEveryKeys->setBounds (x0 + 100, 590, 100, 42);
     fillLenKeys->setBounds (x0 + 216, 590, 140, 42);
+    stutterFillButton.setBounds (x0 + 380, 590, 156, 42);   // 1.8.1
     { for (auto* k : knobs) if (k->tab == tabVary) k->slider.setBounds (x0 + 560 + (100 - D) / 2, 530, D, D); }
     // KEYS: play mode, key mode, CHOKE; SAVE SLICES (each slice as a WAV) on the second row
     keysModeKeys->setBounds (x0, 522, 430, 42);   // 1.8: + ON NOTES
@@ -2080,7 +2129,7 @@ void AutoChopAudioProcessorEditor::showTab (int t)
     keepPitchKey.setVisible (! panelOpen && tab == tabPitch);
     sliceWavsButton.setVisible (! panelOpen && tab == tabKeys);
     for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton, &keyOnButton }) b->setVisible (! panelOpen && tab == tabKey);
-    for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
+    for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get(), &stutterFillButton }) c->setVisible (! panelOpen && tab == tabVary);
     for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
     repaintDesign (secSound.expanded (4));
 }
@@ -2608,7 +2657,8 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
         if (tab == tabVary)
         {
             cap (fillsKey, "ON / OFF"); cap (*fillTypeKeys, "FILL"); cap (*fillEveryKeys, "EVERY (BARS)"); cap (*fillLenKeys, "LENGTH");
-            help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP OR RISE AT THE END OF EVERY 4 OR 8 BARS.");
+            cap (stutterFillButton, "TECH HOUSE VOCAL FILL");
+            help ("FILLS: A ROLL, REVERSE, TAPE STOP, DROP, RISE OR RAMP AT THE END OF EVERY 4 OR 8 BARS. STUTTER FILL: A NEW 4-BAR PATTERN.");
         }
         if (tab == tabKey) paintKeyTab (g);
         if (tab == tabKeys)

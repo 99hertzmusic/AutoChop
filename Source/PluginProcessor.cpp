@@ -112,7 +112,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     l.add (std::make_unique<AudioParameterFloat> (id4 ("formant"), "Formant", NormalisableRange<float> (-12.0f, 12.0f, 0.01f), 0.0f, AudioParameterFloatAttributes().withLabel ("st")));
     l.add (std::make_unique<AudioParameterBool> (id4 ("chipmunk"), "Chipmunk", true));
     l.add (std::make_unique<AudioParameterBool> (id4 ("fills"), "Fills", false));
-    l.add (std::make_unique<AudioParameterChoice> (id4 ("fillType"), "Fill Type", StringArray { "Auto", "Roll", "Reverse", "Tape Stop", "Drop", "Rise" }, ac::fillAuto));
+    l.add (std::make_unique<AudioParameterChoice> (id4 ("fillType"), "Fill Type", StringArray { "Auto", "Roll", "Reverse", "Tape Stop", "Drop", "Rise", "Ramp" }, ac::fillAuto));   // 1.8.1 appended RAMP
     l.add (std::make_unique<AudioParameterChoice> (id4 ("fillEvery"), "Fill Every", StringArray { "4 Bars", "8 Bars" }, 0));
     l.add (std::make_unique<AudioParameterChoice> (id4 ("fillLen"), "Fill Length", StringArray { "Half Bar", "1 Bar" }, 0));
     l.add (std::make_unique<AudioParameterFloat> (id4 ("random"), "Random", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 0.0f, pct));
@@ -709,7 +709,8 @@ juce::var AutoChopAudioProcessor::rhythmToJson (const juce::String& name) const
     for (auto& e : s->pattern.events)
     {
         juce::Array<juce::var> ev { e.tick, e.len, e.slice, e.semis, e.reverse ? 1 : 0, e.level, e.pan, e.roll, e.offset, e.locked ? 1 : 0 };
-        if (e.word) ev.add (1);   // 1.8 MIXED: a WORD chop
+        if (e.word || e.roll == ac::rollRamp) ev.add (e.word ? 1 : 0);   // 1.8 MIXED: a WORD chop
+        if (e.roll == ac::rollRamp) { ev.add (e.rampFrom); ev.add (e.rampTo); ev.add (e.rampDb); }   // 1.8.1 RAMP
         evs.add (juce::var (ev));
     }
     o->setProperty ("events", evs);
@@ -747,6 +748,7 @@ bool AutoChopAudioProcessor::applyRhythm (const juce::var& j, juce::String& erro
         e.tick = ev[0]; e.len = ev[1]; e.slice = ev[2]; e.semis = ev[3]; e.reverse = (int) ev[4] != 0; e.level = ev[5];
         e.pan = ev[6]; e.roll = ev[7]; e.offset = ev[8]; e.locked = ev.size() > 9 && (int) ev[9] != 0;
         e.word = ev.size() > 10 && (int) ev[10] != 0;
+        if (ev.size() > 13) { e.rampFrom = ev[11]; e.rampTo = ev[12]; e.rampDb = ev[13]; }   // (tidyPattern clamps them)
         if (e.tick < 0 || e.tick >= pat.lengthTicks() || e.len <= 0 || e.slice < 0 || e.slice >= oldN) { error = "THAT RHYTHM FILE IS DAMAGED"; return false; }
         pat.events.push_back (e);
     }
@@ -789,6 +791,58 @@ bool AutoChopAudioProcessor::loadRhythm (const juce::File& f, juce::String& erro
     juce::var j;
     if (! f.existsAsFile() || juce::JSON::parse (f.loadFileAsString(), j).failed()) { error = "CAN'T READ THAT RHYTHM"; return false; }
     return applyRhythm (j, error);
+}
+
+// 1.8.1 STUTTER FILL: the tech house vocal fill (measured on a Zenhiser "fire" fill at 130 BPM). The first strong word
+// re-triggers from its start on a smooth ramp from beat 0: 60 hits, 0.111 -> 0.698 beats apart, level +6 dB, over 699
+// ticks (14.5 beats), then plays whole at beat 14.56 and rings out into the echo. That is 4 bars (it can't fit in 2).
+// slowing = false: the same ramp the other way (starts slow, speeds up into the word).
+bool AutoChopAudioProcessor::stutterFill (bool slowing)
+{
+    if (! getSnapshot()->hasAudio()) return false;
+    pushUndoNow();
+    sizeHeld.store (true);
+    setChoice ("size", ac::sizeWord);   // whole words: each hit restarts the word
+    for (int i = 0; i < ac::numBarChoices; ++i) if (ac::barsFor (i) == 4) setChoice ("bars", i);
+    auto set = [this] (const char* id, float v)
+    {
+        auto* ap = apvts.getParameter (id);
+        ap->beginChangeGesture(); ap->setValueNotifyingHost (ap->convertTo0to1 (v)); ap->endChangeGesture();
+    };
+    set ("swing", 50.0f); set ("gate", 100.0f); set ("move", 0.0f); set ("random", 0.0f); set ("fills", 0.0f);
+    set ("space", 45.0f); set ("fade", 60.0f);
+    const juce::ScopedLock el (editLock);
+    auto s = copyCurrent();
+    if (s->sliceSize != ac::sizeWord)
+    {
+        auto sl = speedSlices (*s, ac::sizeWord, -1);
+        if (! sl.empty()) { s->slices = std::move (sl); s->sliceSize = ac::sizeWord; }
+    }
+    const int n = (int) s->slices.size();
+    if (n <= 0) return false;
+    const double rate = s->source->rate;
+    float loud = 0.0f;
+    for (auto& x : s->slices) loud = juce::jmax (loud, x.rms);
+    int w = -1;   // the first strong word: at least half as loud as the loudest, and long enough to hear (120 ms)
+    for (int i = 0; i < n && w < 0; ++i)
+        if (s->slices[(size_t) i].rms >= 0.5f * loud && s->slices[(size_t) i].length() >= 0.12 * rate) w = i;
+    if (w < 0) w = ac::hookSlice (s->slices, rate);
+    ac::Pattern pat;
+    pat.style = juce::jlimit (0, ac::numStyles - 1, (int) pStyle->load());
+    pat.bars = 4; pat.seed = s->pattern.seed; pat.edited = true; pat.words = true;
+    ac::Event r;
+    r.tick = 0; r.len = 699; r.slice = w; r.roll = ac::rollRamp;
+    r.rampFrom = slowing ? 111 : 698; r.rampTo = slowing ? 698 : 111; r.rampDb = 6;
+    ac::Event full;
+    full.tick = 699; full.slice = w;   // beat 14.56 (the reference: 14.55): the whole word, ringing out
+    const double secs = s->slices[(size_t) w].length() / rate;
+    full.len = juce::jlimit (12, pat.lengthTicks() - full.tick, (int) std::ceil (secs * s->contentBpm() / 60.0 * ac::ticksPerBeat) + 6);
+    pat.events = { r, full };
+    ac::tidyPattern (pat, n);
+    s->pattern = pat;
+    s->picker = pickerForNew.load();
+    publish (s);
+    return true;
 }
 
 void AutoChopAudioProcessor::regenerateIfNeeded()

@@ -85,14 +85,33 @@ struct Event
     // 1.8 MIXED chop size: play the whole WORD that contains syllable `slice` (slice is always a syllable index, and for a
     // word chop it is the word's first syllable). Only means something when the slices are MIXED (Snapshot::wordOf).
     bool word = false;
+    // 1.8.1 RAMP (roll == rollRamp): the gap between re-triggers moves smoothly from rampFrom to rampTo (thousandths of a
+    // beat; from < to = slows down, from > to = speeds up) over the chop, and the level rises rampDb from the first
+    // re-trigger to the last (the last plays at the chop's level). Defaults = the tech house "fire" stutter fill.
+    int rampFrom = 111, rampTo = 698, rampDb = 6;
     // Derived (annotateRepeats, never saved): position in a run of the same chop played back to back.
     int rep = 0, run = 1;
     bool operator== (const Event& o) const
     {
         return tick == o.tick && len == o.len && slice == o.slice && semis == o.semis && reverse == o.reverse && level == o.level
-            && pan == o.pan && roll == o.roll && offset == o.offset && locked == o.locked && word == o.word;
+            && pan == o.pan && roll == o.roll && offset == o.offset && locked == o.locked && word == o.word
+            && (roll != rollRamp || (rampFrom == o.rampFrom && rampTo == o.rampTo && rampDb == o.rampDb));
     }
 };
+
+// ── Per-chop REPEAT re-triggers (no allocation: the audio thread uses these) ──
+// RAMP: the re-trigger rate moves exponentially (in time) from 1 / rampFrom to 1 / rampTo over the chop's length L, so
+// re-trigger k starts at t_k = L / ln q * ln (1 + k ln q / (r0 L)) (r0 = start rate, q = end rate / start rate); there are
+// floor (rate integral over L) of them, and the last one plays on to the chop's end. Measured on a Zenhiser tech house
+// "fire" fill (130 BPM): 60 re-triggers from beat 0, gaps 0.111 -> 0.698 beats over 699 ticks, land within 4 ms of every
+// onset of the reference (its level climbs about 6 dB).
+inline constexpr int rampGapMin = 20, rampGapMax = 2000, rampDbMax = 24, rampMaxRepeats = 256;
+int rampCount (const Event& e);
+double rampAt (const Event& e, int k);          // ticks after the chop's tick
+double rampLength (const Event& e, int k, int n); // ticks, to the next re-trigger (the last: to the chop's end)
+float rampGainDb (const Event& e, int k, int n);  // 0 for the last, -rampDb for the first, smooth (in time) between
+int repeatCount (const Event& e);               // how many times the chop starts (1 = no REPEAT)
+double repeatAt (const Event& e, int k);        // ticks after the chop's tick (fixed rolls: k * rollTicks)
 
 struct Pattern
 {

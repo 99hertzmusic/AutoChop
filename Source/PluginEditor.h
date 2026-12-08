@@ -166,6 +166,9 @@ private:
     // 1.8: the selection (SELECT MORE = the visible twin of shift-click; ALL; ONE = back to this chop only) and,
     // in MIXED, what the chop plays: a SYLLABLE or the WORD around it.
     juce::TextButton moreButton { "SELECT MORE" }, allButton { "ALL" }, oneButton { "ONE" }, sylButton { "SYLLABLE" }, wordButton { "WORD" };
+    // 1.8.1 RAMP (shown when the chop's REPEAT is RAMP): which way it goes, and how much the level rises.
+    juce::TextButton rampSlowButton { "SLOWS DOWN" }, rampFastButton { "SPEEDS UP" }, rampDbDown { "-" }, rampDbUp { "+" };
+    juce::String rampDbText;
     juce::OwnedArray<juce::TextButton> repeatKeys;
     bool newGesture = true, refreshing = false;
     juce::String title, sub;
@@ -232,6 +235,7 @@ private:
     void showTab (int t);
     int tab = tabSound;
     juce::OwnedArray<juce::TextButton> tabButtons;
+    juce::TextButton stutterFillButton { "STUTTER FILL" };   // 1.8.1: the tech house vocal fill, one key
     juce::TextButton chipmunkKey { "CHIPMUNK" }, fillsKey { "FILLS" }, chokeKey { "CHOKE" }, sliceWavsButton { "SLICES" }, keepPitchKey { "KEEP PITCH" };
     std::unique_ptr<SegmentControl> speedKeys;   // 1.6
     std::unique_ptr<SegmentControl> fillTypeKeys, fillEveryKeys, fillLenKeys, keysModeKeys, keyPlayKeys;

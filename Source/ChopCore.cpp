@@ -496,8 +496,14 @@ juce::String Pattern::toString() const
     juce::String s;
     s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << ((edited ? 1 : 0) | (words ? 2 : 0)) << "|";
     for (auto& e : events)
+    {
         s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level
-          << "," << e.pan << "," << e.roll << "," << e.offset << "," << (e.locked ? 1 : 0) << (e.word ? ",1" : "") << ";";   // 1.8: ",1" = a WORD chop (MIXED)
+          << "," << e.pan << "," << e.roll << "," << e.offset << "," << (e.locked ? 1 : 0);
+        // 1.8: ",1" = a WORD chop (MIXED). 1.8.1: a RAMP chop adds word, from, to, dB (other chops are written as before).
+        if (e.roll == rollRamp) s << "," << (e.word ? 1 : 0) << "," << e.rampFrom << "," << e.rampTo << "," << e.rampDb;
+        else if (e.word) s << ",1";
+        s << ";";
+    }
     return s;
 }
 
@@ -517,7 +523,7 @@ Pattern Pattern::fromString (const juce::String& str)
     for (auto& ev : juce::StringArray::fromTokens (parts[v2 ? 6 : 5], ";", ""))
     {
         auto f = juce::StringArray::fromTokens (ev, ",", "");
-        if (v2 ? (f.size() < 9 || f.size() > 11) : f.size() != 6) continue;   // (1.3.1 added "locked", 1.8 "word")
+        if (v2 ? (f.size() < 9 || f.size() > 14) : f.size() != 6) continue;   // (1.3.1 added "locked", 1.8 "word", 1.8.1 RAMP)
         Event e;
         e.tick = f[0].getIntValue(); e.len = f[1].getIntValue(); e.slice = f[2].getIntValue();
         e.semis = f[3].getIntValue(); e.reverse = f[4].getIntValue() != 0; e.level = f[5].getIntValue();
@@ -528,12 +534,74 @@ Pattern Pattern::fromString (const juce::String& str)
             e.offset = juce::jmax (0, f[8].getIntValue());
             e.locked = f.size() > 9 && f[9].getIntValue() != 0;
             e.word = f.size() > 10 && f[10].getIntValue() != 0;
+            if (f.size() >= 14)
+            {
+                e.rampFrom = juce::jlimit (rampGapMin, rampGapMax, f[11].getIntValue());
+                e.rampTo = juce::jlimit (rampGapMin, rampGapMax, f[12].getIntValue());
+                e.rampDb = juce::jlimit (-rampDbMax, rampDbMax, f[13].getIntValue());
+            }
         }
         if (e.tick < 0 || e.tick >= p.lengthTicks() || e.len <= 0 || e.slice < 0) continue;
         p.events.push_back (e);
     }
     annotateRepeats (p);
     return p;
+}
+
+// ── 1.8.1 RAMP ───────────────────────────────────────────────────────────────
+namespace
+{
+    struct RampShape { double L, r0, lnq; };
+    RampShape rampShape (const Event& e)
+    {
+        RampShape r;
+        r.L = juce::jmax (1, e.len);
+        const double g0 = juce::jlimit (rampGapMin, rampGapMax, e.rampFrom) * ticksPerBeat / 1000.0;
+        const double g1 = juce::jlimit (rampGapMin, rampGapMax, e.rampTo) * ticksPerBeat / 1000.0;
+        r.r0 = 1.0 / g0;
+        r.lnq = std::log (g0 / g1);   // ln (end rate / start rate)
+        return r;
+    }
+}
+
+int rampCount (const Event& e)
+{
+    const auto r = rampShape (e);
+    const double phi = std::abs (r.lnq) < 1.0e-9 ? r.r0 * r.L : r.r0 * r.L * (std::exp (r.lnq) - 1.0) / r.lnq;
+    return juce::jlimit (1, rampMaxRepeats, (int) std::floor (phi + 1.0e-9));
+}
+
+double rampAt (const Event& e, int k)
+{
+    if (k <= 0) return 0.0;
+    const auto r = rampShape (e);
+    if (std::abs (r.lnq) < 1.0e-9) return k / r.r0;
+    return r.L / r.lnq * std::log (1.0 + k * r.lnq / (r.r0 * r.L));
+}
+
+double rampLength (const Event& e, int k, int n)
+{
+    const double a = rampAt (e, k);
+    return k + 1 >= n ? juce::jmax (1.0, (double) e.len - a) : rampAt (e, k + 1) - a;
+}
+
+float rampGainDb (const Event& e, int k, int n)
+{
+    if (n <= 1) return 0.0f;
+    const double last = rampAt (e, n - 1);
+    return last > 0.0 ? (float) (-(double) e.rampDb * (1.0 - rampAt (e, k) / last)) : 0.0f;
+}
+
+int repeatCount (const Event& e)
+{
+    if (e.roll == rollRamp) return rampCount (e);
+    const int rt = rollTicks (e.roll);
+    return rt > 0 ? juce::jmax (1, e.len / rt) : 1;
+}
+
+double repeatAt (const Event& e, int k)
+{
+    return e.roll == rollRamp ? rampAt (e, k) : (double) (k * rollTicks (e.roll));
 }
 
 void annotateRepeats (Pattern& p)
@@ -562,6 +630,8 @@ void tidyPattern (Pattern& p, int numSlices)
         e.level = juce::jlimit (0, 100, e.level);
         e.pan = juce::jlimit (-100, 100, e.pan);
         e.roll = juce::jlimit (0, numRolls - 1, e.roll);
+        e.rampFrom = juce::jlimit (rampGapMin, rampGapMax, e.rampFrom); e.rampTo = juce::jlimit (rampGapMin, rampGapMax, e.rampTo);
+        e.rampDb = juce::jlimit (-rampDbMax, rampDbMax, e.rampDb);
         e.offset = juce::jmax (0, e.offset);
         keep.push_back (e);
     }
@@ -1975,6 +2045,14 @@ std::vector<Pattern> makeFills (const Pattern& p, const std::vector<Slice>& slic
                 case fillRise:
                     for (auto e : region) { e.semis = juce::jlimit (-24, 24, e.semis + juce::jmin (12, (e.tick - from) / ticksPerStep)); f.events.push_back (e); }
                     break;
+                case fillRamp:   // 1.8.1: the hook re-triggers on a slowing ramp, then plays whole on the last beat (half bar: last half beat)
+                {
+                    const int tail = half ? ticksPerBeat / 2 : ticksPerBeat;
+                    Event r; r.tick = from; r.len = ticksPerBar - from - tail; r.slice = hook; r.roll = rollRamp;
+                    Event w; w.tick = ticksPerBar - tail; w.len = tail; w.slice = hook;
+                    f.events.push_back (r); f.events.push_back (w);
+                    break;
+                }
                 default: break;
             }
             tidyPattern (f, p.numSlices);

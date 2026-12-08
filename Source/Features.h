@@ -138,9 +138,10 @@ inline MoveProfile moveProfile (int s)
 
 // ── 1.4: FILLS (an option, off by default) ───────────────────────────────────
 // Every 4 or 8 bars (host bars), the last bar or half-bar plays a variation instead of the pattern.
-enum FillType { fillAuto = 0, fillRoll, fillReverse, fillTape, fillDrop, fillRise, numFillTypes };
-inline const char* fillName (int f) { static const char* n[] = { "AUTO", "ROLL", "REVERSE", "TAPE STOP", "DROP", "RISE" }; return n[f >= 0 && f < numFillTypes ? f : 0]; }
-inline constexpr int numFillKinds = numFillTypes - 1;   // the real ones (AUTO picks one per fill)
+// 1.8.1: RAMP appended (the stutter ramp: the hook re-triggering on a slowing curve, then played whole).
+enum FillType { fillAuto = 0, fillRoll, fillReverse, fillTape, fillDrop, fillRise, fillRamp, numFillTypes };
+inline const char* fillName (int f) { static const char* n[] = { "AUTO", "ROLL", "REVERSE", "TAPE STOP", "DROP", "RISE", "RAMP" }; return n[f >= 0 && f < numFillTypes ? f : 0]; }
+inline constexpr int numFillKinds = 5;   // the ones AUTO picks from (ROLL..RISE, as 1.4-1.8: old sessions' fills stay the same)
 
 // ── 1.4: PLAY ON KEYBOARD ─────────────────────────────────────────────────────
 // KEYS off: as before, a held note transposes (C3 = no change). KEYS on: C3 up plays slice 1, 2, 3...;
@@ -153,9 +154,11 @@ inline bool keysPlaySlices (int k) { return k == keysOnly || k == keysPlus; }
 inline constexpr int keysBaseNote = 60;   // C3 (Logic / Ableton naming)
 
 // Per-chop REPEAT (chop controls): re-trigger the chop at this rate for its whole length.
-enum Roll { rollOff = 0, roll16, roll32, roll16T, numRolls };
-inline const char* rollName (int r) { static const char* n[] = { "OFF", "1/16", "1/32", "1/16T" }; return n[r >= 0 && r < numRolls ? r : 0]; }
-inline int rollTicks (int r) { static const int t[] = { 0, 12, 6, 8 }; return t[r >= 0 && r < numRolls ? r : 0]; }   // 48 ticks per beat
+// 1.8.1 RAMP (appended): re-triggers on a smooth curve from one rate to another over the chop (Event::rampFrom / rampTo /
+// rampDb, see rampCount / rampAt in ChopCore.h); rollTicks is 0 for it (it has no fixed rate).
+enum Roll { rollOff = 0, roll16, roll32, roll16T, rollRamp, numRolls };
+inline const char* rollName (int r) { static const char* n[] = { "OFF", "1/16", "1/32", "1/16T", "RAMP" }; return n[r >= 0 && r < numRolls ? r : 0]; }
+inline int rollTicks (int r) { static const int t[] = { 0, 12, 6, 8, 0 }; return t[r >= 0 && r < numRolls ? r : 0]; }   // 48 ticks per beat
 
 inline constexpr int numBarChoices = 4;
 inline constexpr int barChoices[numBarChoices] = { 1, 2, 4, 8 };   // 8 added in 1.4

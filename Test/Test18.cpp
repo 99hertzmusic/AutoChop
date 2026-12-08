@@ -179,12 +179,14 @@ static std::unique_ptr<ACP> playProc (int v = 0)
 // ── 1. file names ──
 static void fileNames()
 {
-    std::printf ("\n== file-name key reader (AutoFind 1.2.2 + separated mode words) ==\n");
+    std::printf ("\n== file-name key reader (AutoFind 1.2.3) ==\n");
     struct C { const char* name; int key; };
     const C cases[] = {
         { "Vocal_F.wav", 5 }, { "Hook F 124bpm.wav", 5 }, { "vocal_124_Fm.wav", 17 }, { "Lead_F#min_128.wav", 18 },
         { "Pad_Bbmaj.wav", 10 }, { "Top_C_Min_124.wav", 12 }, { "Lead_G#_MINOR.wav", 20 }, { "Chant_A_MINOR_120.wav", 21 },
         { "Vox C-MINOR.wav", 12 }, { "hook_D_Min.wav", 14 }, { "Ebm_vocal.wav", 15 }, { "Big_Ending_A_take.wav", 9 },
+        { "Vox C MIN 124.wav", 12 }, { "hook_Cmin.wav", 12 }, { "Lead_Fsharp_Minor.wav", 18 }, { "Pad_Bb_Major.wav", 10 },
+        { "Vocal_E_Minimal_120.wav", 4 },
         { "vocal_124bpm.wav", -1 }, { "take-me-higher_128bpm.wav", -1 }, { "hook_124bpm.wav", -1 },
     };
     for (auto& c : cases)
@@ -688,6 +690,195 @@ static void uiShots (const juce::File& outDir)
     shot ("18-keys-gate-play-off.png", [] (AutoChopAudioProcessorEditor& e) { e.showTabForTest (3); });
     std::printf ("    snapshots in %s\n", outDir.getFullPathName().toRawUTF8());
 }
+
+// ── 10. 1.8.1 RAMP + STUTTER FILL ──
+static void rampTests (const juce::File& outDir)
+{
+    std::printf ("\n== 1.8.1 RAMP repeat + STUTTER FILL ==\n");
+    // The curve itself: the reference fill's shape
+    {
+        ac::Event e; e.roll = ac::rollRamp; e.len = 699;   // the defaults: 0.111 -> 0.698 beats, +6 dB
+        const int n = ac::repeatCount (e);
+        check (n == 60, "699 ticks at 0.111 -> 0.698 beats: 60 re-triggers (the reference has 60 before the word), got " + juce::String (n));
+        // independent check: the rate (re-triggers per tick) is exponential in time, so its integral to t_k is exactly k
+        const double r0 = 1.0 / (0.111 * 48), r1 = 1.0 / (0.698 * 48), L = 699, a = std::log (r1 / r0) / L;
+        double worst = 0; bool grows = true;
+        for (int k = 0; k < n; ++k)
+        {
+            const double t = ac::repeatAt (e, k), phi = r0 / a * (std::exp (a * t) - 1.0);
+            worst = juce::jmax (worst, std::abs (phi - k));
+            if (k > 1) grows = grows && (ac::repeatAt (e, k) - ac::repeatAt (e, k - 1)) > (ac::repeatAt (e, k - 1) - ac::repeatAt (e, k - 2));
+        }
+        check (worst < 1.0e-9 && grows, "each re-trigger sits exactly on the curve (error " + juce::String (worst, 12) + " hits); gaps grow every time");
+        check (std::abs (ac::rampGainDb (e, 0, n) + 6.0f) < 1.0e-4f && ac::rampGainDb (e, n - 1, n) == 0.0f, "level: -6 dB on the first hit, the chop's own on the last");
+        ac::Event f = e; f.rampFrom = 698; f.rampTo = 111;
+        const int nf = ac::repeatCount (f);
+        check (nf == n && ac::repeatAt (f, 2) - ac::repeatAt (f, 1) > ac::repeatAt (f, nf - 1) - ac::repeatAt (f, nf - 2), "SPEEDS UP: the same hits, gaps shrinking");
+        // pattern string round trip; other chops keep the old format
+        ac::Pattern p; p.bars = 2; p.numSlices = 4; ac::Event x; x.tick = 12; x.slice = 1;
+        p.bars = 4; p.events = { e, x }; p.events[0].tick = 21; p.events[0].rampDb = 5;
+        const auto str = p.toString();
+        check (ac::Pattern::fromString (str) == p && ac::Pattern::fromString (str).events[0].rampDb == 5, "a RAMP chop round-trips through the pattern string");
+        check (str.contains ("12,12,1,0,0,100,0,0,0,0;"), "a plain chop next to it is written as in 1.8.0");
+    }
+
+    // Rendered: a vocal of clicky syllables (4 ms bursts, then a quiet tone), one RAMP chop, onsets measured in the output.
+    {
+        juce::AudioBuffer<float> v (2, (int) (SR * 2.4));
+        v.clear();
+        const double seg = 0.3;
+        for (int k = 0; k < 8; ++k)
+            for (int i = 0; i < (int) (0.2 * SR); ++i)
+            {
+                const double t = i / SR;
+                const float x = (float) (t < 0.004 ? 0.9 * std::sin (2.0 * juce::MathConstants<double>::pi * 3000.0 * t)
+                                                   : 0.02 * std::sin (2.0 * juce::MathConstants<double>::pi * 220.0 * t));
+                for (int c = 0; c < 2; ++c) v.setSample (c, (int) ((k * seg + 0.05) * SR) + i, x);
+            }
+        auto p = makeProc();
+        p->loadAudio (v, SR, "clicks_128bpm.wav", "/tmp/clicks.wav", 5u);
+        p->setSizeByHand (ac::sizeSyllable);
+        for (auto [id, val] : { std::pair<const char*, float> { "sync", 2.0f }, { "space", 0.0f }, { "fade", 0.0f }, { "move", 0.0f }, { "swing", 50.0f }, { "gate", 100.0f } })
+            setParam (*p, id, val);
+        auto s = p->getSnapshot();
+        int sl = -1;   // a slice that starts on a burst
+        for (int i = 0; i < (int) s->slices.size() && sl < 0; ++i)
+        {
+            const int st = s->slices[(size_t) i].start;
+            for (int k = 0; k < 8; ++k) { const int b = (int) ((k * seg + 0.05) * SR); if (st <= b && b - st < (int) (0.02 * SR)) { sl = i; break; } }
+        }
+        check (sl >= 0, "test vocal sliced on its bursts (" + juce::String ((int) s->slices.size()) + " slices)");
+        if (sl < 0) return;
+        std::vector<int> rest;
+        for (int i = 1; i < (int) s->pattern.events.size(); ++i) rest.push_back (i);
+        p->removeChopsAt (rest);
+        p->editChops ({ 0 }, [sl] (ac::Event& e) { e = ac::Event(); e.tick = 24; e.len = 328; e.slice = sl; e.roll = ac::rollRamp; e.rampFrom = 117; e.rampTo = 280; e.rampDb = 7; });
+        s = p->getSnapshot();
+        const auto ev = s->pattern.events[0];
+        const int n = ac::repeatCount (ev);
+        check (s->pattern.events.size() == 1 && ev.roll == ac::rollRamp && n == 38, "one RAMP chop (328 ticks, 0.117 -> 0.28 beats, +7 dB): 38 hits");
+        // burst offset inside the slice
+        int burst = 0; for (int k = 0; k < 8; ++k) { const int b = (int) ((k * seg + 0.05) * SR); if (b >= s->slices[(size_t) sl].start) { burst = b - s->slices[(size_t) sl].start; break; } }
+        const double bpm = 128.0, spb = 60.0 / bpm * SR;
+        const auto out = run (*p, (juce::int64) (4.0 * 4 * 60.0 / bpm * SR * 0.5 + SR), 512, nullptr, bpm);
+        const float mx = peak (out, 0, out.getNumSamples());
+        std::vector<int> on;
+        int quiet = 0;
+        for (int i = 0; i < out.getNumSamples(); ++i)
+        {
+            const float a = std::abs (out.getSample (0, i));
+            if (a >= 0.1f * mx && quiet >= (int) (0.010 * SR)) on.push_back (i);   // the first sample out of 10 ms of quiet
+            quiet = a < 0.1f * mx ? quiet + 1 : 0;
+        }
+        while (on.size() > (size_t) n) on.pop_back();   // (the second loop)
+        double worstMs = 0;
+        for (int k = 0; k < (int) on.size(); ++k)
+        {
+            const double want = (24.0 + ac::repeatAt (ev, k)) / 48.0 * spb + burst;
+            worstMs = juce::jmax (worstMs, std::abs (on[(size_t) k] - want) / SR * 1000.0);
+        }
+        check ((int) on.size() == n && worstMs < 1.0, "rendered: " + juce::String ((int) on.size()) + " hits, each within " + juce::String (worstMs, 3) + " ms of the curve (want < 1 ms)");
+        // level ramp: the burst peak of the first vs the last hit
+        auto pk = [&] (int i) { return peak (out, i, i + (int) (0.004 * SR)); };
+        if (on.size() >= 2)
+        {
+            const double db = 20.0 * std::log10 (pk (on.back()) / pk (on.front()));
+            check (std::abs (db - 7.0) < 0.5, "level rises " + juce::String (db, 2) + " dB from the first hit to the last (want +7)");
+        }
+        // save / load + undo + multi-select
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto q = makeProc(); q->setStateInformation (mb.getData(), (int) mb.getSize());
+        juce::AudioBuffer<float> ra, rb; p->render (ra, SR, bpm); q->render (rb, SR, bpm);
+        check (q->getSnapshot()->pattern == p->getSnapshot()->pattern && sameBuf (ra, rb), "save / load: the RAMP chop and its render come back identical");
+        p->editChops ({ 0 }, [] (ac::Event& e) { std::swap (e.rampFrom, e.rampTo); e.rampDb = 3; });
+        check (p->getSnapshot()->pattern.events[0].rampFrom == 280 && p->getSnapshot()->pattern.events[0].rampDb == 3, "SPEEDS UP + RISE set (as the panel keys do)");
+        p->undo();
+        check (p->getSnapshot()->pattern.events[0] == ev, "UNDO puts the ramp back");
+    }
+
+    // STUTTER FILL on our own test vocal
+    {
+        auto p = playProc (0);
+        const auto before = p->getSnapshot()->pattern;
+        check (p->stutterFill (true), "STUTTER FILL builds a pattern");
+        auto s = p->getSnapshot();
+        const auto& ev = s->pattern.events;
+        const bool shape = s->pattern.bars == 4 && ev.size() == 2 && ev[0].roll == ac::rollRamp && ev[0].tick == 0 && ev[0].len == 699
+                           && ev[0].rampFrom == 111 && ev[0].rampTo == 698 && ev[0].rampDb == 6 && ac::repeatCount (ev[0]) == 60
+                           && ev[1].tick == 699 && ev[1].roll == ac::rollOff && ev[1].slice == ev[0].slice && s->sliceSize == ac::sizeWord;
+        check (shape, "4 bars, WORD slices: word " + juce::String (ev.empty() ? -1 : ev[0].slice + 1) + " ramps 60 hits from beat 0, then plays whole at beat 14.56");
+        check (getParam (*p, "space") > 30.0f && getParam (*p, "move") == 0.0f && getParam (*p, "swing") == 50.0f, "echo on for the ring-out, MOVE off, no swing");
+        juce::AudioBuffer<float> r; check (p->render (r, SR, 130.0) && r.getMagnitude (0, r.getNumSamples()) > 0.05f, "renders");
+        p->undo();
+        check (p->getSnapshot()->pattern == before, "one UNDO brings the old pattern back");
+        p->stutterFill (false);
+        check (p->getSnapshot()->pattern.events[0].rampFrom > p->getSnapshot()->pattern.events[0].rampTo, "the speeding-up version");
+        // FILL type RAMP
+        p->chopWithSeed (11);
+        setParam (*p, "fills", 1.0f); setParam (*p, "fillType", (float) ac::fillRamp); p->regenerateIfNeeded();
+        s = p->getSnapshot();
+        const int fi = (ac::fillRamp - 1) * 2;
+        check ((int) s->fills.size() == 2 * (ac::numFillTypes - 1) && ! s->fills[(size_t) fi].events.empty() && s->fills[(size_t) fi].events[0].roll == ac::rollRamp,
+               "FILL type RAMP: a ramp in the last bar of every 4 / 8");
+        const auto out = run (*p, (juce::int64) (8 * 4 * 60.0 / 128.0 * SR), 512);
+        check (peak (out, (juce::int64) (12 * 60.0 / 128.0 * SR), (juce::int64) (16 * 60.0 / 128.0 * SR)) > 0.05f, "the RAMP fill plays in bar 4");
+
+        // UI: VARY tab + the chop panel on a RAMP chop
+        p->stutterFill (true);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        auto* e = dynamic_cast<AutoChopAudioProcessorEditor*> (ed.get());
+        for (auto* c : ed->getChildren()) if (auto* pp = dynamic_cast<ProPanel*> (c)) pp->setVisible (false);
+        e->showTabForTest (2);
+        for (int i = 0; i < 30; ++i) e->timerCallback();
+        writePng (ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f), outDir.getChildFile ("181-vary.png"));
+        auto& d = e->displayForTest();
+        d.selectOnlyTick (0);
+        if (d.onOpenChop) d.onOpenChop();
+        for (int i = 0; i < 30; ++i) e->timerCallback();
+        writePng (ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f), outDir.getChildFile ("181-ramp-panel.png"));
+    }
+}
+
+// Render STUTTER FILL on any vocal file (Sam's check): stutterfill <in.wav> <out.wav> [bpm] [up]  ("up" = SPEEDS UP)
+static int stutterRender (const juce::File& in, const juce::File& outFile, double bpm, bool slowing)
+{
+    auto p = makeProc();
+    double rate = 0;
+    auto b = readFile (in, rate, 60.0);
+    if (b.getNumSamples() == 0 || ! p->loadAudio (b, rate, in.getFileName(), in.getFullPathName(), 1u)) { std::printf ("can't load\n"); return 1; }
+    p->ensureStretched (bpm);
+    p->stutterFill (slowing);
+    p->ensureStretched (bpm);
+    auto s = p->getSnapshot();
+    const auto& w = s->slices[(size_t) s->pattern.events[0].slice];
+    std::printf ("space %.0f, fade %.0f, swing %.0f; word %d of %d: %.3f-%.3f s of the vocal\n", getParam (*p, "space"), getParam (*p, "fade"), getParam (*p, "swing"), s->pattern.events[0].slice + 1, (int) s->slices.size(), w.start / s->source->rate, w.end / s->source->rate);
+    // Played as the host would: 4 bars from the bar line, then PLAY off (automated) so the echo rings out for 1.5 s
+    // instead of the loop starting again.
+    const juce::int64 bars4 = (juce::int64) std::ceil (4 * 4 * 60.0 / bpm * SR), total = bars4 + (juce::int64) (1.5 * SR);
+    PH ph; ph.bpm = bpm; p->setPlayHead (&ph);
+    juce::AudioBuffer<float> out (2, (int) total); out.clear();
+    juce::AudioBuffer<float> blk (2, 512);
+    for (juce::int64 pos = 0; pos < total; pos += 512)
+    {
+        const int m = (int) juce::jmin ((juce::int64) 512, total - pos);
+        ph.ppq = (double) pos * bpm / (60.0 * SR);
+        if (pos >= bars4 && p->playParam()) setParam (*p, "play", 0.0f);
+        juce::AudioBuffer<float> bb (blk.getArrayOfWritePointers(), 2, m);
+        juce::MidiBuffer midi; p->processBlock (bb, midi);
+        for (int c = 0; c < 2; ++c) out.copyFrom (c, (int) pos, bb, c, 0, m);
+    }
+    p->setPlayHead (nullptr);
+    outFile.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> os (outFile.createOutputStream());
+    std::unique_ptr<juce::AudioFormatWriter> wr (wav.createWriterFor (os.get(), SR, 2, 24, {}, 0));
+    if (wr == nullptr) return 1;
+    os.release();
+    wr->writeFromAudioSampleBuffer (out, 0, out.getNumSamples());
+    std::printf ("wrote %s (%.2f s)\n", outFile.getFullPathName().toRawUTF8(), out.getNumSamples() / SR);
+    return 0;
+}
+
 // File-name reader on the benchmark list's real names: read / right / wrong, 1.8 against 1.7.
 static int names (const juce::File& list)
 {
@@ -711,6 +902,9 @@ static int names (const juce::File& list)
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 3 && juce::String (argv[1]) == "stutterfill")
+        return stutterRender (juce::File (juce::String (argv[2])), juce::File (juce::String (argv[3])), argc > 4 ? juce::String (argv[4]).getDoubleValue() : 130.0,
+                              ! (argc > 5 && juce::String (argv[5]) == "up"));
     if (argc > 2 && juce::String (argv[1]) == "names") return names (juce::File (juce::String (argv[2])));
     if (argc > 3 && juce::String (argv[1]) == "bench") return bench (juce::File (juce::String (argv[2])), juce::File (juce::String (argv[3])));
     const juce::File outDir (argc > 1 ? juce::String (argv[1]) : juce::File::getCurrentWorkingDirectory().getFullPathName());
@@ -724,6 +918,7 @@ int main (int argc, char** argv)
     oldSessions();
     mixedProcessor (outDir);
     uiShots (outDir);
+    rampTests (outDir);
     std::printf ("\n%s: %d failure(s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
     return failures == 0 ? 0 : 1;
 }

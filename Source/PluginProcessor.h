@@ -78,6 +78,8 @@ public:
     // SLICES: new slices, same rhythm. RHYTHM: new rhythm, same slices. Both keep locked chops; both undo.
     bool swapSlices (std::optional<uint32_t> seed = {});
     bool newRhythm (std::optional<uint32_t> seed = {});
+    // 1.8.1 STUTTER FILL (one key): the first strong word on a smooth re-trigger ramp, then whole with the echo (4 bars).
+    bool stutterFill (bool slowing = true);
 
     // STYLE picked on the panel: sets the style + its SWING / SPACE / MOVE, and its CHOP SIZE unless the user
     // has set CHOP SIZE by hand (then it stays; "use the style's size" hands it back).
