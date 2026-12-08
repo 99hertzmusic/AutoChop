@@ -95,4 +95,14 @@ if(AUTOCHOP_BUILD_TEST)
     target_compile_features(AutoChopKeyTest PRIVATE cxx_std_17)
     target_link_libraries(AutoChopKeyTest PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 
+    # 1.8: multi-select chops, PLAY on / off, PATTERN ON NOTES (MIDI gate), key ON / OFF, AutoFind key detection, MIXED chop size
+    #   AutoChop18Test [outdir]            feature tests + UI snapshots
+    #   AutoChop18Test bench <list.tsv> <out.tsv>   key benchmark on labelled vocals (audio only)
+    #   AutoChop18Test names <list.tsv>             the file-name readers on the same list
+    juce_add_console_app(AutoChop18Test PRODUCT_NAME "AutoChop18Test")
+    target_sources(AutoChop18Test PRIVATE Test/Test18.cpp ${AUTOCHOP_SOURCES})
+    target_compile_definitions(AutoChop18Test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
+        AUTOCHOP_TEST=1 JucePlugin_VersionString="1.8.0" JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_compile_features(AutoChop18Test PRIVATE cxx_std_17)
+    target_link_libraries(AutoChop18Test PRIVATE AutoChopData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 endif()
