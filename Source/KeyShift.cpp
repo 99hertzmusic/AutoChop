@@ -3,7 +3,6 @@
 #include "AutoFind/Analysis.h"
 #include <cmath>
 #include <vector>
-#include <regex>
 
 namespace ac
 {
@@ -65,17 +64,13 @@ int keyFromFilenameLegacy (const juce::String& fileName)
     return found;
 }
 
-// 1.8: AutoFind 1.2.2's reader (Source/AutoFind/Analysis.cpp): "_Fm", "_F#min", "_Bbmaj", "_C_Major", a bare note between
-// separators = major ("_F_" -> F MAJ, as AutoFind reads it), octave notes ("C3"), "Fsharp" / "Bflat".
+// 1.8: AutoFind's reader (Source/AutoFind/Analysis.cpp, 1.2.3): "_Fm", "_F#min", "_Bbmaj", "_C_Major", "_C_Min", "C-MINOR",
+// a bare note between separators = major ("_F_" -> F MAJ, as AutoFind reads it), octave notes ("C3"), "Fsharp" / "Bflat".
 int keyFromFilename (const juce::String& fileName)
 {
     const auto base = juce::File::createFileWithoutCheckingPath ("/" + fileName).getFileNameWithoutExtension();
-    // One addition to AutoFind's reader: a mode WORD after a separator ("_C_Min", "_G#_MINOR", "_C-MINOR") joins its note.
-    // AutoFind reads those as major (5 of 400 labelled vocal loops; the 1.7 reader got them right).
-    static const std::regex joinMode (R"(((?:^|[_\-\s\(\[,])[A-Ga-g](?:#|b)?)[_\-\s]+([Mm][Ii][Nn][Oo][Rr]|[Mm][Ii][Nn]|[Mm][Aa][Jj][Oo][Rr]|[Mm][Aa][Jj])(?=$|[_\-\s\)\]\.,]))");
-    const auto joined = std::regex_replace (base.toStdString(), joinMode, "$1$2");
     int root = -1; bool minor = false;
-    if (! af::keyFromFilename (joined, root, minor) || root < 0) return -1;
+    if (! af::keyFromFilename (base.toStdString(), root, minor) || root < 0) return -1;
     return (minor ? 12 : 0) + root % 12;
 }
 

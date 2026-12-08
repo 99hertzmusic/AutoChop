@@ -1,4 +1,4 @@
-// Copied unchanged from AutoFind 1.2.2 (~/Desktop/Business/Plugins/AutoFind/Source/Analysis.h, commit 4b7ceb5) for AutoChop 1.8
+// Copied unchanged from AutoFind 1.2.3 (~/Desktop/Business/Plugins/AutoFind/Source/Analysis.h, commit c13875c) for AutoChop 1.8
 // key detection. There is no shared library: if AutoFind's key model or file-name reader changes, copy it again.
 #pragma once
 // AutoFind: key + tempo detection. Pure maths on a mono buffer (no JUCE audio classes), so the same code runs on the

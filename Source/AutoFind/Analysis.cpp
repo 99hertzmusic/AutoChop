@@ -1,4 +1,4 @@
-// Copied unchanged from AutoFind 1.2.2 (~/Desktop/Business/Plugins/AutoFind/Source/Analysis.cpp, commit 4b7ceb5) for AutoChop 1.8
+// Copied unchanged from AutoFind 1.2.3 (~/Desktop/Business/Plugins/AutoFind/Source/Analysis.cpp, commit c13875c) for AutoChop 1.8
 // key detection. There is no shared library: if AutoFind's key model or file-name reader changes, copy it again.
 // AutoFind: key + tempo detection (see Analysis.h).
 #include "Analysis.h"
@@ -961,12 +961,14 @@ bool keyFromFilename (const std::string& name, int& root, bool& minor)
     // "DBM_..." isn't D flat. A note that carries an accidental, octave or mode beats a bare letter ("F9 808 Tone A B3" = B; a lone
     // capital M doesn't count, so "03_BM_Bass_Loop_126_C" stays C); otherwise the last note wins.
     // (1.2.2, 274 labelled one-shots: names read right 162 -> 226 of 226, wrong 18 -> 0; 719 labelled loops unchanged.)
-    static const std::regex re (R"((?:^|[_\-\s\(\[,])([A-Ga-g])(#|b|[Ss][Hh][Aa][Rr][Pp]|[Ff][Ll][Aa][Tt])?(-?[0-8](?![0-9]))?\s*([Mm][Ii][Nn][Oo][Rr]|[Mm][Ii][Nn]|[Mm][Aa][Jj][Oo][Rr]|[Mm][Aa][Jj]|m|M)?(?=$|[_\-\s\)\]\.,]))");
+    // (1.2.3) A mode WORD may sit after a separator: "_C_Min", "_G#_MINOR", "C-MINOR", "C MIN" (1.2.2 read those as major).
+    // A lone m / M still has to touch its note ("A_m" is not A minor).
+    static const std::regex re (R"((?:^|[_\-\s\(\[,])([A-Ga-g])(#|b|[Ss][Hh][Aa][Rr][Pp]|[Ff][Ll][Aa][Tt])?(-?[0-8](?![0-9]))?(?:[_\-\s]*([Mm][Ii][Nn][Oo][Rr]|[Mm][Ii][Nn]|[Mm][Aa][Jj][Oo][Rr]|[Mm][Aa][Jj])|\s*(m|M))?(?=$|[_\-\s\)\]\.,]))");
     int lr = -1; bool lm = false, strongSeen = false;
     for (auto it = std::sregex_iterator (name.begin(), name.end(), re); it != std::sregex_iterator(); ++it)
     {
         const auto& mm = *it;
-        const bool strong = mm[2].matched || mm[3].matched || (mm[4].matched && mm[4].str() != "M");   // "BM_" pack prefixes stay weak
+        const bool strong = mm[2].matched || mm[3].matched || mm[4].matched || (mm[5].matched && mm[5].str() != "M");   // "BM_" pack prefixes stay weak
         if (strongSeen && ! strong) continue;   // a bare letter never overrides a qualified note
         const char c = (char) std::toupper (mm[1].str()[0]);
         static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A..G
@@ -975,7 +977,7 @@ bool keyFromFilename (const std::string& name, int& root, bool& minor)
         for (auto& ch : acc) ch = (char) std::tolower (ch);
         if (acc == "#" || acc == "sharp") r = (r + 1) % 12;
         if (acc == "b" || acc == "flat") r = (r + 11) % 12;
-        auto q = mm[4].str();
+        auto q = mm[4].matched ? mm[4].str() : mm[5].str();
         if (q != "M") for (auto& ch : q) ch = (char) std::tolower (ch);   // "M" alone = major; "MIN" / "Min" = minor
         lr = r; lm = (q == "m" || q == "min" || q == "minor");
         strongSeen = strongSeen || strong;
