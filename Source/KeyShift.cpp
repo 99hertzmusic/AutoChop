@@ -1,7 +1,9 @@
 #include "KeyShift.h"
 #include "ChopCore.h"
+#include "AutoFind/Analysis.h"
 #include <cmath>
 #include <vector>
+#include <regex>
 
 namespace ac
 {
@@ -25,7 +27,7 @@ int keyShift (int vocalKey, int trackKey)
     return d;
 }
 
-int keyFromFilename (const juce::String& fileName)
+int keyFromFilenameLegacy (const juce::String& fileName)
 {
     const auto base = juce::File::createFileWithoutCheckingPath ("/" + fileName).getFileNameWithoutExtension();
     auto toks = juce::StringArray::fromTokens (base, "_ -.()[]", "");
@@ -61,6 +63,53 @@ int keyFromFilename (const juce::String& fileName)
         found = (q == 1 ? 12 : 0) + ((pc % 12) + 12) % 12;   // the last key-like token wins (names put the key last)
     }
     return found;
+}
+
+// 1.8: AutoFind 1.2.2's reader (Source/AutoFind/Analysis.cpp): "_Fm", "_F#min", "_Bbmaj", "_C_Major", a bare note between
+// separators = major ("_F_" -> F MAJ, as AutoFind reads it), octave notes ("C3"), "Fsharp" / "Bflat".
+int keyFromFilename (const juce::String& fileName)
+{
+    const auto base = juce::File::createFileWithoutCheckingPath ("/" + fileName).getFileNameWithoutExtension();
+    // One addition to AutoFind's reader: a mode WORD after a separator ("_C_Min", "_G#_MINOR", "_C-MINOR") joins its note.
+    // AutoFind reads those as major (5 of 400 labelled vocal loops; the 1.7 reader got them right).
+    static const std::regex joinMode (R"(((?:^|[_\-\s\(\[,])[A-Ga-g](?:#|b)?)[_\-\s]+([Mm][Ii][Nn][Oo][Rr]|[Mm][Ii][Nn]|[Mm][Aa][Jj][Oo][Rr]|[Mm][Aa][Jj])(?=$|[_\-\s\)\]\.,]))");
+    const auto joined = std::regex_replace (base.toStdString(), joinMode, "$1$2");
+    int root = -1; bool minor = false;
+    if (! af::keyFromFilename (joined, root, minor) || root < 0) return -1;
+    return (minor ? 12 : 0) + root % 12;
+}
+
+// 1.8: AutoFind's key model (note salience + bass root per ~0.37 s frame -> 5 small sequence nets) on the vocal.
+KeyResult detectKeyModel (const juce::AudioBuffer<float>& audio, double sr)
+{
+    KeyResult r;
+    const int n = audio.getNumSamples(), ch = audio.getNumChannels();
+    if (n < 16 || ch < 1 || sr <= 0) return r;
+    std::vector<float> mono ((size_t) n, 0.0f);
+    for (int c = 0; c < ch; ++c)
+    {
+        const float* x = audio.getReadPointer (c);
+        for (int i = 0; i < n; ++i) mono[(size_t) i] += x[i] / (float) ch;
+    }
+    double lr = 0.0;
+    const auto low = af::downsample (mono.data(), n, sr, lr);
+    std::vector<float>().swap (mono);
+    const auto k = af::detectKey (low, lr);
+    r.tuningCents = k.tuningCents;
+    for (int i = 0; i < 12; ++i) r.chroma[(size_t) i] = k.chroma[(size_t) i];
+    {
+        float sum = 0.0f; for (auto v : r.chroma) sum += v;
+        if (sum > 0.0f) for (auto& v : r.chroma) v /= sum;
+    }
+    for (int i = 0; i < numKeys; ++i) r.scores[(size_t) i] = k.prob[(size_t) i];
+    if (! k.valid()) return r;
+    r.key = (k.minor ? 12 : 0) + k.root;
+    r.confidence = k.confidence;
+    // margin: how far ahead of the best key with other notes (the relative shifts the same, so it doesn't count)
+    float other = 0.0f;
+    for (int i = 0; i < numKeys; ++i) if (keyScaleRoot (i) != keyScaleRoot (r.key)) other = juce::jmax (other, k.prob[(size_t) i]);
+    r.margin = k.prob[(size_t) r.key] - other;
+    return r;
 }
 
 // ── YIN ─────────────────────────────────────────────────────────────────────────

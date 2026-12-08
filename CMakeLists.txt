@@ -54,6 +54,7 @@ set(AUTOCHOP_SOURCES
     Source/ChopCore.cpp
     Source/ChopEngine.cpp
     Source/KeyShift.cpp
+    Source/AutoFind/Analysis.cpp   # 1.8: AutoFind 1.2.2 key model + file-name reader (copied)
     Source/Licence/Licence.cpp
     Source/Licence/tweetnacl.c)
 if(APPLE)

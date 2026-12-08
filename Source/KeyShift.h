@@ -25,7 +25,9 @@ juce::String noteName (int pitchClass);   // "C", "C#", "D", "EB", ...
 int keyShift (int vocalKey, int trackKey);
 
 // A key written in a file name (Splice-style: "_Amin", "_C#m", "_Gbmin.wav", "_F#maj", "_E_Min"), else -1.
+// 1.8: AutoFind 1.2.2's reader (a bare note = major: "Vocal_F.wav" -> F MAJ). Legacy = the 1.7 reader (1.7 sessions keep it).
 int keyFromFilename (const juce::String& fileName);
+int keyFromFilenameLegacy (const juce::String& fileName);
 
 struct KeyResult
 {
@@ -40,6 +42,9 @@ struct KeyResult
 // Monophonic pitch track (YIN, ~11 kHz) folded into a note histogram (weighted by loudness and steadiness,
 // corrected for the singer's tuning), scored against major / minor key profiles. Offline, ~50 ms per 10 s.
 KeyResult detectKey (const juce::AudioBuffer<float>& audio, double sr);
+
+// 1.8: AutoFind 1.2.2's key model on the vocal (Source/AutoFind). key / confidence / margin / chroma / scores (= probabilities).
+KeyResult detectKeyModel (const juce::AudioBuffer<float>& audio, double sr);
 
 // Single-frame YIN pitch in Hz (0 = unvoiced) of mono `x` (n samples), for the tests' pitch checks.
 double yinPitch (const float* x, int n, double sr, double minHz = 60.0, double maxHz = 1200.0, float* clarity = nullptr);
