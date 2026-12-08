@@ -654,7 +654,45 @@ int ChopDisplay::brush() const
 void ChopDisplay::selectEvent (int idx)
 {
     const auto s = proc.getSnapshot();
-    selectedTick = s != nullptr && idx >= 0 && idx < (int) s->pattern.events.size() ? s->pattern.events[(size_t) idx].tick : -1;
+    selectOnlyTick (s != nullptr && idx >= 0 && idx < (int) s->pattern.events.size() ? s->pattern.events[(size_t) idx].tick : -1);
+}
+
+std::vector<int> ChopDisplay::selectedIndices() const
+{
+    std::vector<int> out;
+    const auto s = proc.getSnapshot();
+    if (s == nullptr) return out;
+    const auto& ev = s->pattern.events;
+    for (size_t k = 0; k < ev.size(); ++k) if (ev[k].tick == selectedTick) out.push_back ((int) k);
+    if (out.empty()) return out;   // (no primary chop: nothing is selected)
+    for (size_t k = 0; k < ev.size(); ++k)
+        if (ev[k].tick != selectedTick && std::find (selTicks.begin(), selTicks.end(), ev[k].tick) != selTicks.end()) out.push_back ((int) k);
+    return out;
+}
+
+void ChopDisplay::toggleTick (int tick)
+{
+    if (selectedTick >= 0 && std::find (selTicks.begin(), selTicks.end(), selectedTick) == selTicks.end()) selTicks.push_back (selectedTick);
+    const auto it = std::find (selTicks.begin(), selTicks.end(), tick);
+    if (it != selTicks.end())
+    {
+        if (selTicks.size() > 1)   // (the last selected chop stays selected)
+        {
+            selTicks.erase (it);
+            if (selectedTick == tick) selectedTick = selTicks.back();
+        }
+    }
+    else { selTicks.push_back (tick); selectedTick = tick; }
+    repaint();
+}
+
+void ChopDisplay::selectAll()
+{
+    const auto s = proc.getSnapshot();
+    if (s == nullptr || s->pattern.events.empty()) return;
+    selTicks.clear();
+    for (auto& e : s->pattern.events) selTicks.push_back (e.tick);
+    if (! isSelectedTick (selectedTick) || selectedTick < 0) selectedTick = selTicks.front();
     repaint();
 }
 
@@ -757,7 +795,7 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
             {
                 const int idx = press.index, step = s->pattern.events[(size_t) idx].tick / ac::ticksPerStep;
                 const bool locked = s->pattern.events[(size_t) idx].locked;
-                selectedTick = s->pattern.events[(size_t) idx].tick;
+                selectOnlyTick (s->pattern.events[(size_t) idx].tick);
                 juce::PopupMenu m;
                 m.setLookAndFeel (&getLookAndFeel());
                 m.addItem (1, "Change its slice, pitch, length...");
@@ -770,17 +808,23 @@ void ChopDisplay::mouseDown (const juce::MouseEvent& e)
                     if (safe == nullptr) return;
                     if (r == 1 && safe->onOpenChop) safe->onOpenChop();
                     if (r == 2) safe->proc.editChop (idx, [locked] (ac::Event& e) { e.locked = ! locked; });
-                    if (r == 3) { safe->proc.removeChops (step); safe->selectedTick = -1; }
+                    if (r == 3) { safe->proc.removeChops (step); safe->selectOnlyTick (-1); }
                     safe->repaint();
                 });
                 press = {};
             }
-            else selectedTick = s->pattern.events[(size_t) press.index].tick;
+            else
+            {
+                const int t = s->pattern.events[(size_t) press.index].tick;
+                if (e.mods.isShiftDown() || addMode) { toggleTick (t); press = {}; }   // 1.8: building a selection (no drag)
+                else if (isSelectedTick (t) && selTicks.size() > 1) selectedTick = t;   // a selected chop: the group stays
+                else selectOnlyTick (t);
+            }
             break;
         case lane:
             if (! right && proc.addChop (press.step, brush()))
             {
-                selectedTick = press.step * ac::ticksPerStep;
+                selectOnlyTick (press.step * ac::ticksPerStep);
                 proc.audition (brush());
             }
             break;
@@ -808,7 +852,9 @@ void ChopDisplay::mouseDrag (const juce::MouseEvent& e)
         if (idx >= 0 && proc.moveChop (idx, step, ! dragStarted))
         {
             dragStarted = true;
+            const int old = selectedTick;
             selectedTick = step * ac::ticksPerStep + selectedTick % ac::ticksPerStep;
+            for (auto& t : selTicks) if (t == old) t = selectedTick;
         }
         repaint();
     }
@@ -829,7 +875,10 @@ void ChopDisplay::mouseDoubleClick (const juce::MouseEvent& e)
     }
     else if (h.zone == chop)
     {
-        selectEvent (h.index);
+        const auto s = proc.getSnapshot();
+        const int t = h.index >= 0 && h.index < (int) s->pattern.events.size() ? s->pattern.events[(size_t) h.index].tick : -1;
+        if (isSelectedTick (t) && selTicks.size() > 1) selectedTick = t;   // 1.8: opens the whole selection
+        else if (! e.mods.isShiftDown() && ! addMode) selectEvent (h.index);
         if (onOpenChop) onOpenChop();
     }
     repaint();
@@ -840,8 +889,8 @@ bool ChopDisplay::keyPressed (const juce::KeyPress& k)
     if (k == juce::KeyPress::escapeKey) { if (onCloseChop) onCloseChop(); return true; }
     if ((k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) && selectedTick >= 0)
     {
-        proc.removeChops (selectedTick / ac::ticksPerStep);
-        selectedTick = -1;
+        proc.removeChopsAt (selectedIndices());
+        selectOnlyTick (-1);
         repaint();
         return true;
     }
@@ -910,6 +959,8 @@ void ChopDisplay::paint (juce::Graphics& g)
     const float gate = proc.apvts.getRawParameterValue ("gate")->load();
     const int evIdx = proc.uiEvent.load();
     const int curSlice = evIdx >= 0 && evIdx < (int) pat.events.size() ? pat.events[(size_t) evIdx].slice : -1;
+    const bool curWord = curSlice >= 0 && pat.events[(size_t) evIdx].word && s->mixed();   // 1.8 MIXED: a word chop lights its whole word
+    auto wordOfSlice = [&] (int i) { return s->mixed() && i >= 0 && i < (int) s->wordOf.size() ? s->wordOf[(size_t) i] : -1; };
     const int brushNow = brush();
 
     // Header: [-] N SLICES [+]   STYLE   BARS   #seed  ...  [UNDO]  HOST BPM / hint
@@ -934,7 +985,8 @@ void ChopDisplay::paint (juce::Graphics& g)
         case wave:   right = "CLICK: HEAR IT   DOUBLE-CLICK: ADD A LINE"; break;
         case marker: right = "DRAG: MOVE   DOUBLE-CLICK: REMOVE"; break;
         case lane:   right = "CLICK: ADD A CHOP (SLICE " + juce::String (brushNow + 1) + ")"; break;
-        case chop:   right = "DRAG: MOVE   DOUBLE-CLICK: CHANGE ITS SLICE + MORE   RIGHT-CLICK: LOCK / REMOVE"; break;
+        case chop:   right = addMode ? juce::String ("CLICK: ADD TO / TAKE OUT OF THE SELECTION")
+                                     : juce::String ("DRAG: MOVE   DOUBLE-CLICK: CHANGE ITS SLICE + MORE   SHIFT-CLICK: SELECT MORE   RIGHT-CLICK: LOCK / REMOVE"); break;
         case pillMinus: right = "FEWER SLICES"; break;
         case pillPlus:  right = "MORE SLICES"; break;
         case pillUndo:  right = "UNDO THE LAST CHANGE"; break;
@@ -946,6 +998,8 @@ void ChopDisplay::paint (juce::Graphics& g)
     {
         const int sync = (int) proc.apvts.getRawParameterValue ("sync")->load();
         right = "HOST " + juce::String (proc.uiBpm.load(), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM   " + ac::syncName (sync);
+        if (! proc.playParam()) right = "PLAY OFF: SILENT, STILL IN TIME   " + right;   // 1.8
+        else if (proc.keysMode() == ac::keysGate) right = juce::String (proc.uiGateOpen.load() ? "PATTERN ON NOTES: NOTE HELD" : "PATTERN ON NOTES: NO NOTE HELD") + "   " + right;
     }
     // 1.5: the right-hand text gets the room left after the left part, shrinking (then dropping words) so the two never overlap.
     {
@@ -975,7 +1029,12 @@ void ChopDisplay::paint (juce::Graphics& g)
     const int W = juce::jmax (1, (int) waveArea.getWidth());
     if (peaksFor != s->source.get() || peaksWidth != W || peaksFrom != juce::jmax (0, s->slices.front().start - s->source->buf.getNumSamples() / 50)) buildPeaks (*s, W);
     std::vector<bool> used (s->slices.size(), false);
-    for (auto& e : pat.events) if (e.slice >= 0 && e.slice < (int) used.size()) used[(size_t) e.slice] = true;
+    for (auto& e : pat.events)
+    {
+        if (e.slice < 0 || e.slice >= (int) used.size()) continue;
+        used[(size_t) e.slice] = true;
+        if (e.word && s->mixed()) for (size_t i = 0; i < used.size(); ++i) if (s->wordOf[i] == s->wordOf[(size_t) e.slice]) used[i] = true;
+    }
     // Show the part of the file that has vocal in it (loops often start or end with silence).
     const int total = s->source->buf.getNumSamples();
     const int pad = total / 50;
@@ -989,7 +1048,7 @@ void ChopDisplay::paint (juce::Graphics& g)
     auto sliceX = [&] (int sample) { return waveArea.getX() + (float) (sample - v0) / (float) n * waveArea.getWidth(); };
     if (curSlice >= 0 && curSlice < (int) s->slices.size() && proc.uiPlaying.load())
     {
-        const auto& sl = s->slices[(size_t) curSlice];
+        const auto& sl = s->sliceFor (pat.events[(size_t) evIdx]);
         g.setColour (Pal::accent.withAlpha (0.13f));
         g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start), waveArea.getY(), sliceX (sl.end), waveArea.getBottom()));
     }
@@ -1009,7 +1068,7 @@ void ChopDisplay::paint (juce::Graphics& g)
         juce::Colour c = Pal::silkLo.withAlpha (0.35f);
         if (inside && used[si]) c = Pal::accent.withAlpha (0.8f);
         else if (inside) c = Pal::silkMid.withAlpha (0.55f);
-        if (inside && (int) si == curSlice && proc.uiPlaying.load()) c = Pal::level;
+        if (inside && proc.uiPlaying.load() && ((int) si == curSlice || (curWord && wordOfSlice ((int) si) == wordOfSlice (curSlice)))) c = Pal::level;
         g.setColour (c);
         const float y0 = mid - pMax[(size_t) x] * half, y1 = mid - pMin[(size_t) x] * half;
         g.fillRect (waveArea.getX() + (float) x, y0, 1.0f, juce::jmax (1.0f, y1 - y0));
@@ -1020,6 +1079,21 @@ void ChopDisplay::paint (juce::Graphics& g)
         const auto& sl = s->slices[(size_t) brushNow];
         g.setColour (Pal::level.withAlpha (0.8f));
         g.fillRect (juce::Rectangle<float>::leftTopRightBottom (sliceX (sl.start) + 1.0f, waveArea.getBottom() + 2.0f, sliceX (sl.end) - 1.0f, waveArea.getBottom() + 4.0f));
+    }
+    // 1.8 MIXED: the words as brackets along the bottom of the waveform (W1, W2 ...).
+    if (s->mixed())
+    {
+        g.setFont (Fonts::led (9.5f, 0.0f));
+        for (size_t w = 0; w < s->words.size(); ++w)
+        {
+            const auto& wd = s->words[w];
+            const float x0 = sliceX (wd.start) + 1.5f, x1 = sliceX (wd.end) - 1.5f, y = waveArea.getBottom() - 5.0f;
+            if (x1 - x0 < 3.0f) continue;
+            g.setColour (Pal::accent.withAlpha (0.55f));
+            g.fillRect (x0, y, x1 - x0, 1.5f);
+            g.fillRect (x0, y - 4.0f, 1.0f, 5.5f); g.fillRect (x1 - 1.0f, y - 4.0f, 1.0f, 5.5f);
+            if (x1 - x0 > 18.0f) g.drawText ("W" + juce::String ((int) w + 1), juce::Rectangle<float> (x0 + 3.0f, y - 12.0f, 26.0f, 10.0f), juce::Justification::centredLeft, false);
+        }
     }
     // Slice lines + numbers (a grip on top so they look draggable).
     g.setFont (Fonts::led (10.0f, 0.0f));
@@ -1034,11 +1108,11 @@ void ChopDisplay::paint (juce::Graphics& g)
         juce::Path grip;
         grip.addTriangle (x - 3.5f, waveArea.getY() - 1.0f, x + 4.5f, waveArea.getY() - 1.0f, x + 0.5f, waveArea.getY() + 4.0f);
         g.fillPath (grip);
-        if (x - lastLabel >= (proc.keysMode() != ac::keysOff ? 30.0f : 16.0f))
+        if (x - lastLabel >= (ac::keysPlaySlices (proc.keysMode()) ? 30.0f : 16.0f))
         {
             g.setColour (Pal::accent.withAlpha (used[i] ? 0.95f : 0.45f));
             g.drawText (juce::String ((int) i + 1), juce::Rectangle<float> (x + 4.0f, waveArea.getY() - 2.0f, 20.0f, 11.0f), juce::Justification::centredLeft);
-            if (proc.keysMode() != ac::keysOff)   // PLAY ON KEYBOARD: which key plays it (C3 = slice 1)
+            if (ac::keysPlaySlices (proc.keysMode()))   // PLAY ON KEYBOARD: which key plays it (C3 = slice 1)
             {
                 g.setColour (Pal::level.withAlpha (0.8f));
                 g.drawText (juce::MidiMessage::getMidiNoteName (ac::keysBaseNote + (int) i, true, true, 3),
@@ -1073,7 +1147,8 @@ void ChopDisplay::paint (juce::Graphics& g)
         const float w = juce::jmax (3.0f, (float) e.len * gate / 100.0f / (float) pat.lengthTicks() * laneA.getWidth() - 1.0f);
         auto r = juce::Rectangle<float> (x0 + 0.5f, laneA.getY() + 4.0f, juce::jmin (w, laneA.getRight() - x0 - 0.5f), laneA.getHeight() - 8.0f);
         const bool now = (int) i == evIdx && proc.uiPlaying.load();
-        g.setColour (Pal::accent.withAlpha (now ? 0.95f : 0.25f + 0.45f * e.level / 100.0f));
+        const float dim = proc.uiGateOpen.load() || ! proc.uiPlaying.load() ? 1.0f : 0.4f;   // 1.8: PLAY off / no note held = silent
+        g.setColour (Pal::accent.withAlpha ((now ? 0.95f : 0.25f + 0.45f * e.level / 100.0f) * dim));
         g.fillRoundedRectangle (r, 2.0f);
         if (e.roll != ac::rollOff)   // per-chop REPEAT: tick marks at the repeat rate
         {
@@ -1086,11 +1161,18 @@ void ChopDisplay::paint (juce::Graphics& g)
             g.setColour (Pal::level);
             g.drawRoundedRectangle (r.expanded (1.5f), 3.0f, 1.5f);
         }
+        else if (isSelectedTick (e.tick))   // 1.8: the rest of the selection
+        {
+            g.setColour (Pal::level.withAlpha (0.8f));
+            g.drawRoundedRectangle (r.expanded (1.5f), 3.0f, 1.0f);
+            g.fillEllipse (r.getCentreX() - 2.0f, r.getBottom() + 0.5f, 4.0f, 4.0f);
+        }
         if (e.locked)   // a small padlock in the corner
             padlock (g, juce::Rectangle<float> (r.getRight() - 10.0f, r.getY() + 2.0f, 8.0f, 10.0f), Pal::level);
         if (r.getWidth() >= 14.0f)
         {
             juce::String t = juce::String (e.slice + 1);
+            if (e.word && s->mixed()) t = "W" + juce::String (wordOfSlice (e.slice) + 1);   // 1.8 MIXED: word chops say which word
             if (e.reverse) t = "R" + t;
             if (e.semis != 0)
             {
@@ -1397,22 +1479,52 @@ ChopPanel::ChopPanel (AutoChopAudioProcessor& p, ChopDisplay& d) : proc (p), dis
     kPitch.slider.setDoubleClickReturnValue (true, 0.0);
     kPan.slider.setDoubleClickReturnValue (true, 0.0);
     kVol.slider.setDoubleClickReturnValue (true, 100.0);
-    kSlice.slider.onValueChange = [this, &kSlice] { const int v = (int) kSlice.slider.getValue() - 1; edit ([v] (ac::Event& e) { e.slice = v; }); proc.audition (v); };
+    // SLICE: the syllable (or in MIXED, for a word chop, the word) every selected chop plays.
+    kSlice.slider.onValueChange = [this, &kSlice]
+    {
+        if (refreshing) return;
+        const int v = (int) kSlice.slider.getValue() - 1;
+        const auto s = proc.getSnapshot();
+        const int i = eventIndex();
+        if (i < 0) return;
+        const bool word = s->mixed() && s->pattern.events[(size_t) i].word;
+        const int slice = word ? juce::jmax (0, ac::firstSyllableOf (s->wordOf, v)) : v;
+        edit ([slice, word] (ac::Event& e) { e.slice = slice; e.word = word; });
+        proc.audition (slice, word);
+    };
     kPitch.slider.onValueChange = [this, &kPitch] { const int v = (int) kPitch.slider.getValue(); edit ([v] (ac::Event& e) { e.semis = v; }); };
     kPan.slider.onValueChange   = [this, &kPan]   { const int v = (int) kPan.slider.getValue(); edit ([v] (ac::Event& e) { e.pan = v; }); };
     kVol.slider.onValueChange   = [this, &kVol]   { const int v = (int) kVol.slider.getValue(); edit ([v] (ac::Event& e) { e.level = v; }); };
     kLen.slider.onValueChange   = [this, &kLen]   { const int v = lengthTicks[(int) kLen.slider.getValue()]; edit ([v] (ac::Event& e) { e.len = v; }); };
 
     reverseButton.setClickingTogglesState (false);
-    reverseButton.onClick = [this] { newGesture = true; edit ([] (ac::Event& e) { e.reverse = ! e.reverse; }); };
-    removeButton.onClick = [this]
+    reverseButton.onClick = [this]
     {
         const int i = eventIndex();
         if (i < 0) return;
-        proc.removeChops (proc.getSnapshot()->pattern.events[(size_t) i].tick / ac::ticksPerStep);
-        display.selectedTick = -1;
+        const bool rev = ! proc.getSnapshot()->pattern.events[(size_t) i].reverse;   // every selected chop the same way
+        newGesture = true;
+        edit ([rev] (ac::Event& e) { e.reverse = rev; });
+    };
+    removeButton.onClick = [this]
+    {
+        if (eventIndex() < 0) return;
+        proc.removeChopsAt (display.selectedIndices());   // every selected chop, one UNDO step
+        display.selectOnlyTick (-1);
         if (onClose) onClose();
     };
+    for (auto* b : { &moreButton, &allButton, &oneButton }) { b->getProperties().set ("pill", true); addAndMakeVisible (b); }
+    moreButton.setTooltip ("On: clicking chops in the lane adds them to (or takes them out of) the selection, like shift-click");
+    allButton.setTooltip ("Select every chop: changes here then go to all of them");
+    oneButton.setTooltip ("Back to just this chop");
+    moreButton.onClick = [this] { display.addMode = ! display.addMode; refresh(); display.repaint(); };
+    allButton.onClick = [this] { display.selectAll(); refresh(); };
+    oneButton.onClick = [this] { display.addMode = false; display.selectOnlyTick (display.selectedTick); refresh(); };
+    sylButton.setTooltip ("Plays one syllable");
+    wordButton.setTooltip ("Plays the whole word this syllable is in");
+    sylButton.onClick = [this] { if (! refreshing) { proc.setChopsWord (display.selectedIndices(), false); refresh(); } };
+    wordButton.onClick = [this] { if (! refreshing) { proc.setChopsWord (display.selectedIndices(), true); refresh(); } };
+    for (auto* b : { &sylButton, &wordButton }) { b->setClickingTogglesState (false); addChildComponent (b); }
     backButton.getProperties().set ("lit", true);
     backButton.onClick = [this] { if (onClose) onClose(); };
     for (int r = 0; r < ac::numRolls; ++r)
@@ -1439,7 +1551,7 @@ void ChopPanel::edit (const std::function<void (ac::Event&)>& change)
     if (refreshing) return;
     const int i = eventIndex();
     if (i < 0) return;
-    proc.editChop (i, change, newGesture);
+    proc.editChops (display.selectedIndices(), change, newGesture);   // 1.8: every selected chop, one UNDO step per gesture
     newGesture = ! knobs[0]->slider.isMouseButtonDown() && ! knobs[1]->slider.isMouseButtonDown() && ! knobs[2]->slider.isMouseButtonDown()
                  && ! knobs[3]->slider.isMouseButtonDown() && ! knobs[4]->slider.isMouseButtonDown();
     refresh();
@@ -1452,14 +1564,23 @@ void ChopPanel::refresh()
     const auto s = proc.getSnapshot();
     const auto& e = s->pattern.events[(size_t) i];
     const juce::ScopedValueSetter<bool> rs (refreshing, true);
-    knobs[0]->slider.setRange (1.0, juce::jmax (2.0, (double) s->slices.size()), 1.0);
-    knobs[0]->slider.setValue (e.slice + 1, juce::dontSendNotification);
+    // (drop selected chops that are gone)
+    display.selTicks.erase (std::remove_if (display.selTicks.begin(), display.selTicks.end(), [&] (int t)
+                            { return std::none_of (s->pattern.events.begin(), s->pattern.events.end(), [t] (const ac::Event& x) { return x.tick == t; }); }),
+                            display.selTicks.end());
+    const int nSel = juce::jmax (1, (int) display.selectedIndices().size());
+    const bool word = s->mixed() && e.word;
+    const int wIdx = word ? s->wordOf[(size_t) juce::jlimit (0, (int) s->wordOf.size() - 1, e.slice)] : -1;
+    const int count = word ? (int) s->words.size() : (int) s->slices.size();
+    knobs[0]->label = word ? "WORD" : "SLICE";
+    knobs[0]->slider.setRange (1.0, juce::jmax (2.0, (double) count), 1.0);
+    knobs[0]->slider.setValue ((word ? wIdx : e.slice) + 1, juce::dontSendNotification);
     knobs[1]->slider.setValue (e.semis, juce::dontSendNotification);
     knobs[2]->slider.setValue (e.pan, juce::dontSendNotification);
     knobs[3]->slider.setValue (e.level, juce::dontSendNotification);
     const int li = lengthIndexFor (e.len);
     knobs[4]->slider.setValue (li, juce::dontSendNotification);
-    knobs[0]->value = juce::String (e.slice + 1) + " OF " + juce::String ((int) s->slices.size());
+    knobs[0]->value = juce::String ((word ? wIdx : e.slice) + 1) + " OF " + juce::String (count);
     knobs[1]->value = e.semis == 0 ? juce::String ("0 ST") : (e.semis > 0 ? "+" : "") + juce::String (e.semis) + " ST";
     knobs[2]->value = e.pan == 0 ? juce::String ("CENTRE") : (e.pan < 0 ? "L " + juce::String (-e.pan) : "R " + juce::String (e.pan));
     knobs[3]->value = juce::String (e.level) + " %";
@@ -1467,8 +1588,24 @@ void ChopPanel::refresh()
     reverseButton.setToggleState (e.reverse, juce::dontSendNotification);
     for (int r = 0; r < repeatKeys.size(); ++r) repeatKeys[r]->setToggleState (r == e.roll, juce::dontSendNotification);
     const int step = e.tick / ac::ticksPerStep;
-    title = "CHOP " + juce::String (i + 1);
-    sub = "BAR " + juce::String (step / 16 + 1) + "  STEP " + juce::String (step % 16 + 1) + "   (DOUBLE-CLICK ANOTHER CHOP TO SWITCH)";
+    if (nSel > 1)
+    {
+        title = juce::String (nSel) + " CHOPS";
+        sub = "CHANGES GO TO ALL " + juce::String (nSel) + (display.addMode ? "   CLICK CHOPS TO ADD / TAKE OUT" : "   SHIFT-CLICK TO ADD / TAKE OUT");
+    }
+    else
+    {
+        title = "CHOP " + juce::String (i + 1);
+        sub = "BAR " + juce::String (step / 16 + 1) + "  STEP " + juce::String (step % 16 + 1)
+              + (display.addMode ? "   CLICK CHOPS TO SELECT MORE" : "   SHIFT-CLICK: SELECT MORE");
+    }
+    moreButton.setToggleState (display.addMode, juce::dontSendNotification);
+    moreButton.getProperties().set ("lit", display.addMode);
+    oneButton.setEnabled (nSel > 1);
+    // MIXED: SYLLABLE / WORD (lit = what the shown chop plays)
+    sylButton.setVisible (s->mixed()); wordButton.setVisible (s->mixed());
+    sylButton.setToggleState (! word, juce::dontSendNotification);
+    wordButton.setToggleState (word, juce::dontSendNotification);
     repaint();
 }
 
@@ -1477,7 +1614,12 @@ void ChopPanel::resized()
     const int D = 64, cy = 68, cell = 96;
     for (int i = 0; i < knobs.size(); ++i) knobs[i]->slider.setBounds (cell * i + (cell - D) / 2, cy - D / 2, D, D);
     backButton.setBounds (getWidth() - 96, 0, 96, 30);
+    oneButton.setBounds (backButton.getX() - 10 - 52, 5, 52, 20);
+    allButton.setBounds (oneButton.getX() - 6 - 52, 5, 52, 20);
+    moreButton.setBounds (allButton.getX() - 6 - 112, 5, 112, 20);
     const int x = cell * knobs.size() + 8, w = getWidth() - x;
+    sylButton.setBounds (x + 64, 150, (w - 64) / 2 - 3, 32);
+    wordButton.setBounds (x + 64 + (w - 64) / 2 + 3, 150, w - 64 - (w - 64) / 2 - 3, 32);
     reverseButton.setBounds (x, 34, w / 2 - 3, 40);
     removeButton.setBounds (x + w / 2 + 3, 34, w - w / 2 - 3, 40);
     const int kw = (w - 3 * 4) / ac::numRolls;
@@ -1494,7 +1636,8 @@ void ChopPanel::paint (juce::Graphics& g)
     g.drawText (title, r.withTrimmedLeft (17.0f), juce::Justification::centredLeft);
     g.setFont (Fonts::silkMed (11.0f, 0.1f));
     g.setColour (Pal::silkLo);
-    g.drawText (sub, r.withTrimmedLeft (17.0f + textWidth (Fonts::silkBold (16.0f, 0.22f), title) + 14.0f).withTrimmedRight (104.0f), juce::Justification::centredLeft);
+    g.drawFittedText (sub, r.withTrimmedLeft (17.0f + textWidth (Fonts::silkBold (16.0f, 0.22f), title) + 14.0f).withRight ((float) moreButton.getX() - 8.0f).toNearestInt(),
+                      juce::Justification::centredLeft, 1, 0.75f);
     for (auto* k : knobs)
     {
         const auto sb = k->slider.getBounds();
@@ -1510,6 +1653,7 @@ void ChopPanel::paint (juce::Graphics& g)
     g.setColour (Pal::silkMid);
     const auto rk = repeatKeys[0]->getBounds();
     g.drawText ("REPEAT", rk.getX(), rk.getY() - 20, 200, 16, juce::Justification::centredLeft);
+    if (sylButton.isVisible()) g.drawText ("PLAYS", rk.getX(), sylButton.getY(), 60, sylButton.getHeight(), juce::Justification::centredLeft);
 }
 
 // ── Editor ────────────────────────────────────────────────────────────────────
@@ -1522,7 +1666,7 @@ static constexpr float minScale = 0.8f, maxScale = 1.6f;
 AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
       barKeys (P (p, "bars"), { "1", "2", "4", "8" }),
-      sizeKeys (P (p, "size"), { "SYL", "WORD", "PHRASE" }),
+      sizeKeys (P (p, "size"), { "SYL", "WORD", "PHRASE", "MIXED" }),
       syncKeys (P (p, "sync"), { "STRETCH", "VARI", "OFF" }),
       display (p), styleScreen (p), browser (p), chopPanel (p, display), dragTile (p), proPanel (p)
 {
@@ -1661,7 +1805,7 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     fillTypeKeys = std::make_unique<SegmentControl> (P (p, "fillType"), juce::StringArray { "AUTO", "ROLL", "REV", "TAPE", "DROP", "RISE" });
     fillEveryKeys = std::make_unique<SegmentControl> (P (p, "fillEvery"), juce::StringArray { "4", "8" });
     fillLenKeys = std::make_unique<SegmentControl> (P (p, "fillLen"), juce::StringArray { "HALF", "BAR" });
-    keysModeKeys = std::make_unique<SegmentControl> (P (p, "keys"), juce::StringArray { "OFF", "KEYS", "KEYS+PATTERN" });
+    keysModeKeys = std::make_unique<SegmentControl> (P (p, "keys"), juce::StringArray { "OFF", "KEYS", "KEYS+PATTERN", "ON NOTES" });
     keyPlayKeys = std::make_unique<SegmentControl> (P (p, "keyPlay"), juce::StringArray { "ONE-SHOT", "HOLD" });
     for (auto* sc : { fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get(), keysModeKeys.get(), keyPlayKeys.get() })
     {
@@ -1678,7 +1822,16 @@ AutoChopAudioProcessorEditor::AutoChopAudioProcessorEditor (AutoChopAudioProcess
     trackKeyButton.onClick = [this] { showKeyMenu (true); };
     keyDownButton.onClick = [this] { proc.pushUndoNow(); setKeyParam ("keyNudge", juce::jlimit (-12, 12, proc.keyNudgeParam() - 1)); };
     keyUpButton.onClick = [this] { proc.pushUndoNow(); setKeyParam ("keyNudge", juce::jlimit (-12, 12, proc.keyNudgeParam() + 1)); };
-    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton }) addChildComponent (b);
+    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton, &keyOnButton }) addChildComponent (b);
+    // 1.8: TRACK KEY on / off. OFF = the vocal exactly as loaded (the track key and -/+ are kept, just not used).
+    keyOnButton.setClickingTogglesState (false);
+    keyOnButton.setTooltip ("Track key on / off. Off: the vocal plays exactly as loaded");
+    keyOnButton.onClick = [this] { flipParam ("keyOn"); };
+    // 1.8: PLAY on / off. Off: the chops fade out, the pattern keeps its place in the bar (automate it in your DAW).
+    playButton.setClickingTogglesState (false);
+    playButton.setTooltip ("Chops on / off. Off: silent, but the pattern keeps its place, so on again lands in time. Automate it in your DAW");
+    playButton.onClick = [this] { flipParam ("play"); };
+    addAndMakeVisible (playButton);
     sliceWavsButton.setButtonText ("SAVE SLICES");
     sliceWavsButton.setTooltip ("Saves every slice as its own WAV in Music/99Hertz/AutoChop/Slices and shows the folder");
     sliceWavsButton.onClick = [this] { exportSliceWavs(); };
@@ -1729,13 +1882,15 @@ void AutoChopAudioProcessorEditor::resized()
     proc.uiScale.store (scale);
 
     // ── Header: logo | loop screen | BPM -/+ | RECORD LOAD | UNDO REDO ──
-    ledArea = { 300, 30, 360, 66 };
-    bpmUp.setBounds (668, 34, 36, 28);
-    bpmDown.setBounds (668, 64, 36, 28);
-    grabButton.setBounds (716, 36, 104, 54);
-    loadButton.setBounds (828, 36, 104, 54);
-    undoButton.setBounds (948, 36, 62, 54);
-    redoButton.setBounds (W - padX - 62, 36, 62, 54);
+    // 1.8: PLAY joins the header (the LED a little narrower, the keys a little slimmer)
+    ledArea = { 290, 30, 340, 66 };
+    bpmUp.setBounds (638, 34, 36, 28);
+    bpmDown.setBounds (638, 64, 36, 28);
+    playButton.setBounds (686, 36, 84, 54);
+    grabButton.setBounds (782, 36, 90, 54);
+    loadButton.setBounds (878, 36, 82, 54);
+    undoButton.setBounds (970, 36, 50, 54);
+    redoButton.setBounds (W - padX - 50, 36, 50, 54);
 
     // ── The screen ──
     display.setBounds (padX, 122, W - 2 * padX, 240);
@@ -1747,8 +1902,8 @@ void AutoChopAudioProcessorEditor::resized()
     prevStyle.setBounds (padX + 80, ry, 40, rh);
     styleScreen.setBounds (padX + 124, ry + 2, 300, rh - 4);
     nextStyle.setBounds (padX + 428, ry, 40, rh);
-    sizeKeys.gap = 6;
-    sizeKeys.setBounds (532, ry, 192, rh);
+    sizeKeys.gap = 4;
+    sizeKeys.setBounds (526, ry, 202, rh);   // 1.8: + MIXED
     barKeys.gap = 4;
     barKeys.setBounds (742, ry, 140, rh);
     chopButton.setBounds (902, ry, 92, rh);
@@ -1780,17 +1935,19 @@ void AutoChopAudioProcessorEditor::resized()
     fillLenKeys->setBounds (x0 + 216, 590, 140, 42);
     { for (auto* k : knobs) if (k->tab == tabVary) k->slider.setBounds (x0 + 560 + (100 - D) / 2, 530, D, D); }
     // KEYS: play mode, key mode, CHOKE; SAVE SLICES (each slice as a WAV) on the second row
-    keysModeKeys->setBounds (x0, 522, 340, 42);
-    keyPlayKeys->setBounds (x0 + 356, 522, 200, 42);
-    chokeKey.setBounds (x0 + 572, 522, 100, 42);
+    keysModeKeys->setBounds (x0, 522, 430, 42);   // 1.8: + ON NOTES
+    keyPlayKeys->setBounds (x0 + 446, 522, 180, 42);
+    chokeKey.setBounds (x0 + 642, 522, 100, 42);
     sliceWavsButton.setBounds (x0, 590, 160, 42);
     // TRACK KEY: VOCAL KEY > TRACK KEY = SHIFT, - / + by hand; the note strip under them
-    vocalKeyButton.setBounds (x0, 522, 150, 42);
-    trackKeyButton.setBounds (x0 + 190, 522, 150, 42);
-    keyShiftScreen = { x0 + 380, 522, 150, 42 };
-    keyDownButton.setBounds (x0 + 556, 522, 56, 42);
-    keyUpButton.setBounds (x0 + 620, 522, 56, 42);
-    keyStrip = { x0, 586, 676, 56 };
+    // 1.8: ON / OFF first
+    keyOnButton.setBounds (x0, 522, 76, 42);
+    vocalKeyButton.setBounds (x0 + 94, 522, 140, 42);
+    trackKeyButton.setBounds (x0 + 270, 522, 140, 42);
+    keyShiftScreen = { x0 + 446, 522, 130, 42 };
+    keyDownButton.setBounds (x0 + 598, 522, 56, 42);
+    keyUpButton.setBounds (x0 + 662, 522, 56, 42);
+    keyStrip = { x0, 586, 718, 56 };
     showTab (tab);
 
     // ── Bottom right: EXPORT ──
@@ -1922,7 +2079,7 @@ void AutoChopAudioProcessorEditor::showTab (int t)
     speedKeys->setVisible (! panelOpen && tab == tabPitch);
     keepPitchKey.setVisible (! panelOpen && tab == tabPitch);
     sliceWavsButton.setVisible (! panelOpen && tab == tabKeys);
-    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton }) b->setVisible (! panelOpen && tab == tabKey);
+    for (auto* b : { &vocalKeyButton, &trackKeyButton, &keyDownButton, &keyUpButton, &keyOnButton }) b->setVisible (! panelOpen && tab == tabKey);
     for (auto* c : std::initializer_list<juce::Component*> { &fillsKey, fillTypeKeys.get(), fillEveryKeys.get(), fillLenKeys.get() }) c->setVisible (! panelOpen && tab == tabVary);
     for (auto* c : std::initializer_list<juce::Component*> { keysModeKeys.get(), keyPlayKeys.get(), &chokeKey }) c->setVisible (! panelOpen && tab == tabKeys);
     repaintDesign (secSound.expanded (4));
@@ -1975,6 +2132,14 @@ void AutoChopAudioProcessorEditor::showMoveMenu()
     });
 }
 
+void AutoChopAudioProcessorEditor::flipParam (const char* id)
+{
+    proc.pushUndoNow();
+    auto* prm = proc.apvts.getParameter (id);
+    prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValue() > 0.5f ? 0.0f : 1.0f); prm->endChangeGesture();
+    timerCallback();
+}
+
 void AutoChopAudioProcessorEditor::setKeyParam (const char* id, int index)
 {
     auto* prm = proc.apvts.getParameter (id);
@@ -2019,6 +2184,7 @@ void AutoChopAudioProcessorEditor::showKeyMenu (bool track)
         if (safe == nullptr || r == 0) return;
         safe->proc.pushUndoNow();
         safe->setKeyParam (track ? "trackKey" : "vocalKey", r - 1);
+        if (track && r > 1 && ! safe->proc.keyOnParam()) safe->setKeyParam ("keyOn", 1);   // 1.8: picking a track key turns it on
         const auto snap = safe->proc.getSnapshot();
         if (track && r > 1 && snap->hasAudio())
         {
@@ -2201,13 +2367,25 @@ void AutoChopAudioProcessorEditor::timerCallback()
         trackKeyButton.getProperties().set ("lit", tk >= 0);
         vocalKeyButton.getProperties().set ("lit", proc.vocalKeyParam() >= 0);
         const int st = s->hasAudio() ? s->keySemis : proc.wantedKeyShift (*s);
-        const auto tabText = st == 0 ? juce::String ("TRACK KEY") : "KEY " + juce::String (st > 0 ? "+" : "") + juce::String (st) + " ST";
+        const bool kon = proc.keyOnParam();
+        const auto tabText = ! kon ? juce::String ("KEY: OFF") : st == 0 ? juce::String ("KEY: ON") : "KEY " + juce::String (st > 0 ? "+" : "") + juce::String (st) + " ST";
+        if (keyOnButton.getButtonText() != (kon ? "ON" : "OFF")) keyOnButton.setButtonText (kon ? "ON" : "OFF");
+        keyOnButton.setToggleState (kon, juce::dontSendNotification);
+        keyOnButton.getProperties().set ("lit", kon);
+        keyDownButton.setEnabled (kon); keyUpButton.setEnabled (kon);
         if (tabButtons[tabKey]->getButtonText() != tabText) tabButtons[tabKey]->setButtonText (tabText);
         shownShift += ((float) st - shownShift) * 0.25f;   // the note strip slides to the new key
         if (std::abs ((float) st - shownShift) < 0.01f) shownShift = (float) st;
     }
     const bool has = s->hasAudio();
     bpmDown.setEnabled (has); bpmUp.setEnabled (has);
+    {   // 1.8 PLAY
+        const bool on = proc.playParam();
+        if (playButton.getButtonText() != (on ? "PLAY ON" : "PLAY OFF")) playButton.setButtonText (on ? "PLAY ON" : "PLAY OFF");
+        playButton.setToggleState (on, juce::dontSendNotification);
+        playButton.getProperties().set ("lit", on);
+        playButton.getProperties().set ("warn", ! on);
+    }
     if (sizeFollow.isVisible() != proc.sizeHeld.load()) { sizeFollow.setVisible (proc.sizeHeld.load()); repaintDesign (sizeFollow.getBounds().expanded (24)); }
     for (auto [b, id] : { std::pair<juce::TextButton*, const char*> { &chipmunkKey, "chipmunk" }, { &fillsKey, "fills" }, { &chokeKey, "keyChoke" }, { &keepPitchKey, "keepPitch" } })
     {
@@ -2233,7 +2411,8 @@ void AutoChopAudioProcessorEditor::timerCallback()
     else if (has)
     {
         ledLabel = "LOOP  " + juce::String (s->loopBeats) + " BEATS";
-        if (const int vk = proc.vocalKeyNow (*s); vk >= 0)   // 1.7: the vocal's key (as it plays) on the main screen
+        if (! proc.keyOnParam()) ledLabel << "   KEY OFF";   // 1.8: no key shift at all
+        else if (const int vk = proc.vocalKeyNow (*s); vk >= 0)   // 1.7: the vocal's key (as it plays) on the main screen
             ledLabel << "   " << ac::keyName (ac::keyTransposed (vk, s->keySemis));
         ledText = juce::File::createFileWithoutCheckingPath ("/" + s->name).getFileNameWithoutExtension().toUpperCase();
         ledRightLabel = "LOOP BPM";
@@ -2271,14 +2450,16 @@ void AutoChopAudioProcessorEditor::paintKeyTab (juce::Graphics& g)
     };
     const bool byHand = proc.vocalKeyParam() >= 0;
     // (a found key with a small lead over a key a fifth away is right about half the time: say so)
+    const bool kon = proc.keyOnParam();
+    cap (keyOnButton.getBounds(), kon ? "KEY SHIFT" : "KEY SHIFT OFF");
     cap (vocalKeyButton.getBounds(), byHand ? "VOCAL KEY (SET BY YOU)" : s->keyFromName ? "VOCAL KEY (FILE NAME)"
-                                   : s->detectedKey >= 0 && s->keyConfidence < 0.08f ? "VOCAL KEY (FOUND: CHECK IT)" : "VOCAL KEY (FOUND)");
-    cap (trackKeyButton.getBounds(), "TRACK KEY");
+                                   : AutoChopAudioProcessor::keyNeedsCheck (*s) ? "VOCAL KEY (FOUND: CHECK IT)" : "VOCAL KEY (FOUND)");
+    cap (trackKeyButton.getBounds(), kon ? "TRACK KEY" : "TRACK KEY: PICK ONE TO TURN ON");
     const int want = proc.wantedKeyShift (*s);
     const bool busy = has && want != s->keySemis;
-    cap (keyShiftScreen, busy ? "SHIFTING..." : "WHOLE VOCAL");
+    cap (keyShiftScreen, ! kon ? "AS LOADED" : busy ? "SHIFTING..." : "WHOLE VOCAL");
     const int nudge = proc.keyNudgeParam();
-    cap (keyDownButton.getBounds().getUnion (keyUpButton.getBounds()), nudge == 0 ? juce::String ("BY HAND") : "BY HAND " + juce::String (nudge > 0 ? "+" : "") + juce::String (nudge));
+    cap (keyDownButton.getBounds().getUnion (keyUpButton.getBounds()), ! kon ? juce::String ("BY HAND (OFF)") : nudge == 0 ? juce::String ("BY HAND") : "BY HAND " + juce::String (nudge > 0 ? "+" : "") + juce::String (nudge));
 
     // > between the key buttons, = before the shift
     g.setColour (Pal::silkLo);
@@ -2295,16 +2476,16 @@ void AutoChopAudioProcessorEditor::paintKeyTab (juce::Graphics& g)
         auto r = keyShiftScreen.toFloat();
         drawScreen (g, r);
         const int st = has ? s->keySemis : want;
-        const auto t = st == 0 ? juce::String ("0 ST") : (st > 0 ? "+" : "") + juce::String (st) + " ST";
+        const auto t = ! kon && ! busy ? juce::String ("OFF") : st == 0 ? juce::String ("0 ST") : (st > 0 ? "+" : "") + juce::String (st) + " ST";
         g.setFont (Fonts::led (22.0f, 0.04f));
-        glowText (g, t, r, juce::Justification::centred, (busy ? Pal::accent.withAlpha (0.55f) : Pal::accent));
+        glowText (g, t, r, juce::Justification::centred, (busy || ! kon ? Pal::accent.withAlpha (0.55f) : Pal::accent));
     }
     // Note strip
     {
         const auto R = keyStrip.toFloat();
         const float cw = R.getWidth() / 12.0f;
         const auto bars = R.withTrimmedBottom (16.0f);
-        const int track = proc.trackKeyParam();
+        const int track = kon ? proc.trackKeyParam() : -1;
         const int vk = proc.vocalKeyNow (*s);
         const int scaleKey = track >= 0 ? track : (vk >= 0 ? ac::keyTransposed (vk, s->keySemis) : -1);
         const int root = scaleKey >= 0 ? ac::keyScaleRoot (scaleKey) : -1;
@@ -2434,7 +2615,9 @@ void AutoChopAudioProcessorEditor::paint (juce::Graphics& g)
         {
             cap (*keysModeKeys, "PLAY ON KEYBOARD"); cap (*keyPlayKeys, "KEY"); cap (chokeKey, "NEW KEY CUTS");
             cap (sliceWavsButton, "EACH SLICE AS A WAV");
-            help ("C3 PLAYS SLICE 1, C#3 SLICE 2... BELOW C3 TRANSPOSES. KEYS STOPS THE PATTERN.");
+            if (proc.keysMode() == ac::keysGate)
+                help ("ON NOTES: THE PATTERN PLAYS ONLY WHILE A MIDI NOTE IS HELD. DRAW NOTES WHERE YOU WANT CHOPS.");
+            else help ("C3 PLAYS SLICE 1, C#3 SLICE 2... BELOW C3 TRANSPOSES. KEYS STOPS THE PATTERN. ON NOTES: CHOPS ONLY WHILE A NOTE IS HELD.");
         }
     }
     title (secExport, "EXPORT", on);

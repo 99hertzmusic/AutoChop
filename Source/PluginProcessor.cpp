@@ -49,6 +49,7 @@ AutoChopAudioProcessor::AutoChopAudioProcessor()
     pKeyPlay = apvts.getRawParameterValue ("keyPlay"); pKeyChoke = apvts.getRawParameterValue ("keyChoke");
     pSpeed = apvts.getRawParameterValue ("speed"); pKeepPitch = apvts.getRawParameterValue ("keepPitch");
     pTrackKey = apvts.getRawParameterValue ("trackKey"); pVocalKey = apvts.getRawParameterValue ("vocalKey"); pKeyNudge = apvts.getRawParameterValue ("keyNudge");
+    pKeyOn = apvts.getRawParameterValue ("keyOn"); pPlay = apvts.getRawParameterValue ("play");
     apvts.addParameterListener ("size", this);
     apvts.addParameterListener ("style", this);
     apvts.addParameterListener ("bars", this);
@@ -115,10 +116,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
     l.add (std::make_unique<AudioParameterChoice> (id4 ("fillEvery"), "Fill Every", StringArray { "4 Bars", "8 Bars" }, 0));
     l.add (std::make_unique<AudioParameterChoice> (id4 ("fillLen"), "Fill Length", StringArray { "Half Bar", "1 Bar" }, 0));
     l.add (std::make_unique<AudioParameterFloat> (id4 ("random"), "Random", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 0.0f, pct));
-    l.add (std::make_unique<AudioParameterChoice> (id4 ("keys"), "Keys", StringArray { "Off", "Keys", "Keys + Pattern" }, ac::keysOff));
+    l.add (std::make_unique<AudioParameterChoice> (id4 ("keys"), "Keys", StringArray { "Off", "Keys", "Keys + Pattern", "Pattern On Notes" }, ac::keysOff));   // 1.8 appended PATTERN ON NOTES
     l.add (std::make_unique<AudioParameterChoice> (id4 ("keyPlay"), "Key Play", StringArray { "One-Shot", "Hold" }, 0));
     l.add (std::make_unique<AudioParameterBool> (id4 ("keyChoke"), "Key Choke", true));
-    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "size", 3 }, "Chop Size", StringArray { "Syllable", "Word", "Phrase" }, ac::sizeWord));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "size", 3 }, "Chop Size", StringArray { "Syllable", "Word", "Phrase", "Mixed" }, ac::sizeWord));   // 1.8 appended MIXED
     // 1.6 (appended): SPEED of the vocal before it's chopped. Sessions from before 1.6 have neither, so they open at 1x.
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "speed", 6 }, "Speed", StringArray { "1/2x", "1x", "1.5x", "2x" }, ac::speedNormalIdx));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "keepPitch", 6 }, "Keep Pitch", false));
@@ -135,6 +136,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoChopAudioProcessor::crea
                    AudioParameterIntAttributes().withLabel ("st")
                        .withStringFromValueFunction ([] (int v, int) { return (v > 0 ? "+" : "") + String (v); })));
     }
+    // 1.8 (appended): TRACK KEY on / off (off = the vocal exactly as loaded; a 1.7 session with a key set loads ON, see
+    // setStateInformation), and PLAY (off = the chops fade out, the pattern keeps its place in the bar). Old sessions: PLAY on.
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "keyOn", 8 }, "Track Key On", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "play", 8 }, "Play", true));
     return l;
 }
 
@@ -180,13 +185,24 @@ void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
     // MIDI in: KEYS off = a held note transposes (C3 = none), as before. KEYS on: C3 and up play slices
     // (collected here, played at their exact sample below); below C3 transposes (C2 = none).
+    // 1.8 PATTERN ON NOTES: every note opens the gate at its exact sample (collected the same way); no transpose.
     // Nothing is ever passed on or generated.
     const int km = juce::jlimit (0, ac::numKeysModes - 1, (int) pKeys->load());
+    const bool gateMode = km == ac::keysGate;
+    if (gateMode != lastGateMode) { gateNotes.fill (false); lastGateMode = gateMode; if (gateMode) numHeld = 0; }
     int numKeys = 0;
     for (const auto m : midi)
     {
         const auto msg = m.getMessage();
-        if (km != ac::keysOff && (msg.isNoteOn() || msg.isNoteOff()) && msg.getNoteNumber() >= ac::keysBaseNote)
+        if (gateMode)
+        {
+            const bool allOff = msg.isAllNotesOff() || msg.isAllSoundOff();
+            if ((msg.isNoteOn() || msg.isNoteOff() || allOff) && numKeys < (int) keyEvents.size())
+                keyEvents[(size_t) numKeys++] = { juce::jlimit (0, juce::jmax (0, buffer.getNumSamples() - 1), m.samplePosition),
+                                                  allOff ? -1 : msg.getNoteNumber(), msg.getFloatVelocity(), msg.isNoteOn() };
+            continue;
+        }
+        if (ac::keysPlaySlices (km) && (msg.isNoteOn() || msg.isNoteOff()) && msg.getNoteNumber() >= ac::keysBaseNote)
         {
             if (numKeys < (int) keyEvents.size())
                 keyEvents[(size_t) numKeys++] = { juce::jlimit (0, juce::jmax (0, buffer.getNumSamples() - 1), m.samplePosition), msg.getNoteNumber(),
@@ -250,15 +266,19 @@ void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     buffer.clear();
 
     auto p = readParams();
-    p.transpose = numHeld > 0 ? juce::jlimit (-24, 24, held[(size_t) numHeld - 1] - (km == ac::keysOff ? 60 : 48)) : 0;
+    p.transpose = numHeld > 0 && ! gateMode ? juce::jlimit (-24, 24, held[(size_t) numHeld - 1] - (km == ac::keysOff ? 60 : 48)) : 0;
     const bool patternPlays = playing && km != ac::keysOnly;   // KEYS (only): the pattern stops, the keys play
+    // 1.8: PLAY off, or PATTERN ON NOTES with no note held: the chops fade out; the pattern runs on underneath, in time.
+    const bool playOn = pPlay->load() > 0.5f;
+    auto gateNow = [&] { return playOn && (! gateMode || std::any_of (gateNotes.begin(), gateNotes.end(), [] (bool b) { return b; })); };
+    p.gateOpen = gateNow();
 
     const ac::Snapshot* s = active.get();
     // STRETCH: ask the worker for the loop at this tempo (it polls; nothing here waits, locks or allocates).
     if (p.sync == ac::syncStretch && s != nullptr && s->hasAudio() && std::abs (s->stretchedBpm - bpm) >= 0.05)
         stretchRequest.store (bpm);
 
-    if (const int a = auditionReq.exchange (-1); a >= 0) engine.audition (s, p, a, bpm);
+    if (const int a = auditionReq.exchange (-1); a >= 0) engine.audition (s, p, a & 0xffff, bpm, (a & 0x10000) != 0);
 
     auto renderRange = [&] (int from, int to)
     {
@@ -286,10 +306,18 @@ void AutoChopAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         const auto& ke = keyEvents[(size_t) k];
         renderRange (cur, ke.at);
         cur = juce::jmax (cur, ke.at);
+        if (gateMode)
+        {
+            if (ke.note < 0) gateNotes.fill (false);
+            else gateNotes[(size_t) (ke.note & 127)] = ke.on;
+            p.gateOpen = gateNow();
+            continue;
+        }
         if (ke.on) engine.noteOn (s, p, ke.note - ac::keysBaseNote, ke.velocity, ke.note, bpm);
         else if (p.keyHold) engine.noteOff (ke.note);
     }
     renderRange (cur, n);
+    uiGateOpen.store (p.gateOpen);
     uiEvent.store (playing ? engine.playingEvent() : -1);
     uiPeak.store (buffer.getMagnitude (0, n));
 }
@@ -403,8 +431,46 @@ ac::Snapshot::Ptr AutoChopAudioProcessor::copyCurrent() const
     return s;
 }
 
+// 1.8 MIXED: the words over the syllables, found again whenever the syllables change (on the loaded audio, before
+// SPEED, so the words are the same at every speed). Word chops then point at their word's first syllable.
+void AutoChopAudioProcessor::rebuildWords (ac::Snapshot& s)
+{
+    if (s.sliceSize != ac::sizeMixed || ! s.hasAudio())
+    {
+        s.wordOf.clear(); s.words.clear(); s.wordsFor.clear();
+        for (auto& e : s.pattern.events) e.word = false;
+        return;
+    }
+    std::vector<int> edges;
+    for (auto& x : s.slices) { edges.push_back (x.start); edges.push_back (x.end); }
+    if (edges != s.wordsFor || s.wordOf.size() != s.slices.size())
+    {
+        const auto& orig = s.original != nullptr ? *s.original : *s.source;
+        auto syl = s.slices;
+        if (s.original != nullptr && std::abs (s.speed - 1.0f) > 1.0e-4f)
+            for (auto& x : syl) { x.start = (int) std::lround (x.start * (double) s.speed); x.end = (int) std::lround (x.end * (double) s.speed); }
+        s.wordOf = ac::wordGroups (orig.buf, orig.rate, s.loopBpm, syl);
+        s.wordsFor = edges;
+    }
+    s.words = ac::wordsFromGroups (s.slices, s.wordOf);
+    ac::canonWords (s.pattern, s.wordOf);
+    ac::annotateRepeats (s.pattern);
+}
+
+ac::Pattern AutoChopAudioProcessor::makePattern (const ac::Snapshot& s, int style, int bars, uint32_t seed, const ac::Picks& pk) const
+{
+    if (s.sliceSize == ac::sizeMixed)
+    {
+        ac::Snapshot t = s;   // (cheap: audio is shared) the words for these syllables
+        rebuildWords (t);
+        return ac::generateMixed (t.slices, t.wordOf, t.words, s.source->rate, style, bars, seed, pk);
+    }
+    return ac::generatePattern (s.slices, s.source->rate, style, bars, seed, s.sliceSize, pk);
+}
+
 void AutoChopAudioProcessor::publish (ac::Snapshot::Ptr s)
 {
+    rebuildWords (*s);
     if (s->hasAudio()) s->fills = ac::makeFills (s->pattern, s->slices, s->source->rate);   // FILLS follow the pattern
     {
         const juce::ScopedLock gl (garbageLock);
@@ -493,7 +559,7 @@ bool AutoChopAudioProcessor::loadAudio (const juce::AudioBuffer<float>& in, doub
     s->name = name; s->path = path;
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     s->sliceSize = size;
-    s->pattern = ac::generatePattern (s->slices, rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, size, picks());
+    s->pattern = makePattern (*s, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, picks());
     s->picker = pickerForNew.load();
     if (before != nullptr) pushUndo (*before);   // a new file / RECORD: UNDO brings back what was there (or nothing)
     publish (s);
@@ -548,7 +614,7 @@ void AutoChopAudioProcessor::chopWithSeed (uint32_t seed)
     // 1.5: a new CHOP steers away from the slices the last one played (the result is saved, so a session stays the same).
     ac::Picks pk = picks();
     for (auto& e : old.events) if (std::find (pk.avoid.begin(), pk.avoid.end(), e.slice) == pk.avoid.end()) pk.avoid.push_back (e.slice);
-    s->pattern = ac::generatePattern (s->slices, s->source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed, s->sliceSize, pk);
+    s->pattern = makePattern (*s, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), seed, pk);
     s->picker = pk.version;
     ac::keepLocked (s->pattern, old);
     if (std::any_of (old.events.begin(), old.events.end(), [] (const ac::Event& e) { return e.locked; })) s->pattern.edited = true;
@@ -560,7 +626,7 @@ bool AutoChopAudioProcessor::swapSlices (std::optional<uint32_t> seed)
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        auto np = ac::swapSlices (s.pattern, s.slices, s.source->rate, sd, pickerForNew.load());
+        auto np = ac::swapSlices (s.pattern, s.slices, s.source->rate, sd, pickerForNew.load(), s.mixed() ? &s.wordOf : nullptr, s.mixed() ? &s.words : nullptr);
         if (np == s.pattern) return false;
         s.pattern = np;
         s.picker = pickerForNew.load();
@@ -573,7 +639,8 @@ bool AutoChopAudioProcessor::newRhythm (std::optional<uint32_t> seed)
     const uint32_t sd = seed.has_value() ? *seed : (uint32_t) juce::Random::getSystemRandom().nextInt();
     return applyEdit (true, [&] (ac::Snapshot& s)
     {
-        s.pattern = ac::newRhythm (s.pattern, s.slices, s.source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, s.sliceSize, pickerForNew.load());
+        s.pattern = ac::newRhythm (s.pattern, s.slices, s.source->rate, (int) pStyle->load(), ac::barsFor ((int) pBars->load()), sd, s.sliceSize, pickerForNew.load(),
+                                   s.mixed() ? &s.wordOf : nullptr, s.mixed() ? &s.words : nullptr);
         s.picker = pickerForNew.load();
         return true;
     });
@@ -640,7 +707,11 @@ juce::var AutoChopAudioProcessor::rhythmToJson (const juce::String& name) const
     o->setProperty ("params", juce::var (prm));
     juce::Array<juce::var> evs;
     for (auto& e : s->pattern.events)
-        evs.add (juce::Array<juce::var> { e.tick, e.len, e.slice, e.semis, e.reverse ? 1 : 0, e.level, e.pan, e.roll, e.offset, e.locked ? 1 : 0 });
+    {
+        juce::Array<juce::var> ev { e.tick, e.len, e.slice, e.semis, e.reverse ? 1 : 0, e.level, e.pan, e.roll, e.offset, e.locked ? 1 : 0 };
+        if (e.word) ev.add (1);   // 1.8 MIXED: a WORD chop
+        evs.add (juce::var (ev));
+    }
     o->setProperty ("events", evs);
     return juce::var (o);
 }
@@ -675,6 +746,7 @@ bool AutoChopAudioProcessor::applyRhythm (const juce::var& j, juce::String& erro
         ac::Event e;
         e.tick = ev[0]; e.len = ev[1]; e.slice = ev[2]; e.semis = ev[3]; e.reverse = (int) ev[4] != 0; e.level = ev[5];
         e.pan = ev[6]; e.roll = ev[7]; e.offset = ev[8]; e.locked = ev.size() > 9 && (int) ev[9] != 0;
+        e.word = ev.size() > 10 && (int) ev[10] != 0;
         if (e.tick < 0 || e.tick >= pat.lengthTicks() || e.len <= 0 || e.slice < 0 || e.slice >= oldN) { error = "THAT RHYTHM FILE IS DAMAGED"; return false; }
         pat.events.push_back (e);
     }
@@ -744,7 +816,7 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
             s->slices = std::move (sl);
             s->sliceSize = size;
             s->loopBeats = ac::loopBeatsFor (s->source->buf.getNumSamples(), s->source->rate, s->loopBpm);
-            s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, size, picks());
+            s->pattern = makePattern (*s, style, bars, c->pattern.seed, picks());
             s->picker = pickerForNew.load();
             publish (s);
             return;
@@ -758,7 +830,7 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
         if (sl.empty()) return;   // (the panel saved an UNDO step before it changed CHOP SIZE)
         s->slices = std::move (sl);
         s->sliceSize = size;
-        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, size, picks());
+        s->pattern = makePattern (*s, style, bars, c->pattern.seed, picks());
         s->picker = pickerForNew.load();
         publish (s);
         return;
@@ -770,7 +842,7 @@ void AutoChopAudioProcessor::regenerateIfNeeded()
     else
     {
         // a new style replaces the pattern: the panel saved an UNDO step before it changed STYLE
-        s->pattern = ac::generatePattern (s->slices, s->source->rate, style, bars, c->pattern.seed, c->sliceSize, picks());
+        s->pattern = makePattern (*s, style, bars, c->pattern.seed, picks());
         s->picker = pickerForNew.load();
     }
     publish (s);
@@ -864,7 +936,7 @@ bool AutoChopAudioProcessor::setSliceCount (int n)
         auto sl = speedSlices (s, s.sliceSize, n);
         if (sl.empty() || sl.size() == s.slices.size()) return false;
         s.slices = std::move (sl);
-        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize, picks());
+        s.pattern = makePattern (s, s.pattern.style, s.pattern.bars, s.pattern.seed, picks());
         s.picker = pickerForNew.load();
         return true;
     });
@@ -880,7 +952,7 @@ bool AutoChopAudioProcessor::resetSlices()
         for (size_t i = 0; same && i < sl.size(); ++i) same = sl[i].start == s.slices[i].start && sl[i].end == s.slices[i].end;
         if (same) return false;
         s.slices = std::move (sl);
-        s.pattern = ac::generatePattern (s.slices, s.source->rate, s.pattern.style, s.pattern.bars, s.pattern.seed, s.sliceSize, picks());
+        s.pattern = makePattern (s, s.pattern.style, s.pattern.bars, s.pattern.seed, picks());
         s.picker = pickerForNew.load();
         return true;
     });
@@ -903,14 +975,59 @@ bool AutoChopAudioProcessor::moveChop (int eventIndex, int step, bool undoable)
 
 bool AutoChopAudioProcessor::editChop (int eventIndex, const std::function<void (ac::Event&)>& change, bool undoable)
 {
+    return editChops ({ eventIndex }, change, undoable);
+}
+
+// 1.8 multi-select: the same change on every chop in the list, as ONE undo step.
+bool AutoChopAudioProcessor::editChops (const std::vector<int>& eventIndices, const std::function<void (ac::Event&)>& change, bool undoable)
+{
     return applyEdit (undoable, [&] (ac::Snapshot& s)
     {
-        if (eventIndex < 0 || eventIndex >= (int) s.pattern.events.size()) return false;
-        const auto before = s.pattern.events[(size_t) eventIndex];
-        change (s.pattern.events[(size_t) eventIndex]);
-        if (s.pattern.events[(size_t) eventIndex] == before) return false;
+        bool any = false;
+        std::vector<int> done;
+        for (int i : eventIndices)
+        {
+            if (i < 0 || i >= (int) s.pattern.events.size() || std::find (done.begin(), done.end(), i) != done.end()) continue;
+            done.push_back (i);
+            const auto before = s.pattern.events[(size_t) i];
+            change (s.pattern.events[(size_t) i]);
+            if (! (s.pattern.events[(size_t) i] == before)) any = true;
+        }
+        if (! any) return false;
         s.pattern.edited = true;
         ac::tidyPattern (s.pattern, (int) s.slices.size());
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::setChopsWord (const std::vector<int>& eventIndices, bool word)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        if (! s.mixed()) return false;
+        bool any = false;
+        for (int i : eventIndices)
+            if (i >= 0 && i < (int) s.pattern.events.size())
+                any = ac::setChopWord (s.pattern.events[(size_t) i], word, s.slices, s.wordOf, s.words, s.source->rate, s.contentBpm()) || any;
+        if (! any) return false;
+        s.pattern.edited = true;
+        ac::tidyPattern (s.pattern, (int) s.slices.size());
+        return true;
+    });
+}
+
+bool AutoChopAudioProcessor::removeChopsAt (const std::vector<int>& eventIndices)
+{
+    return applyEdit (true, [&] (ac::Snapshot& s)
+    {
+        const auto before = s.pattern.events.size();
+        std::vector<int> ticks;
+        for (int i : eventIndices) if (i >= 0 && i < (int) s.pattern.events.size()) ticks.push_back (s.pattern.events[(size_t) i].tick);
+        s.pattern.events.erase (std::remove_if (s.pattern.events.begin(), s.pattern.events.end(), [&] (const ac::Event& e)
+                                { return std::find (ticks.begin(), ticks.end(), e.tick) != ticks.end(); }), s.pattern.events.end());
+        if (s.pattern.events.size() == before) return false;
+        s.pattern.edited = true;
+        ac::annotateRepeats (s.pattern);
         return true;
     });
 }
@@ -996,6 +1113,7 @@ int AutoChopAudioProcessor::vocalKeyNow (const ac::Snapshot& s) const
 
 int AutoChopAudioProcessor::wantedKeyShift (const ac::Snapshot& s) const
 {
+    if (! keyOnParam()) return 0;   // 1.8: OFF = no shift at all (TRACK KEY and the -/+ keys are ignored)
     const int track = trackKeyParam();
     const int match = track >= 0 ? ac::keyShift (vocalKeyNow (s), juce::jmin (track, ac::numKeys - 1)) : 0;
     return juce::jlimit (-12, 12, match + keyNudgeParam());
@@ -1009,8 +1127,14 @@ bool AutoChopAudioProcessor::ensureKeyShift()
     if (c->detectedKey == -2)
     {
         const auto& orig = c->original != nullptr ? c->original : (c->unshifted != nullptr ? c->unshifted : c->source);
-        const auto kr = ac::detectKey (orig->buf, orig->rate);
-        const int fromName = ac::keyFromFilename (c->name);
+        // 1.8: AutoFind's reader + key model (on 400 labelled vocal loops: 60 % exact key, 74 % right notes, against
+        // 35 % / 65 % for 1.7's pitch histogram). A 1.7 session that had its key on keeps 1.7's answer (keyMethod 1).
+        const bool legacy = c->keyMethod == 1;
+        const int fromName = legacy ? ac::keyFromFilenameLegacy (c->name) : ac::keyFromFilename (c->name);
+        ac::KeyResult kr;
+        if (legacy) kr = ac::detectKey (orig->buf, orig->rate);
+        else if (fromName < 0) kr = ac::detectKeyModel (orig->buf, orig->rate);
+        else { const auto m = ac::detectKeyModel (orig->buf, orig->rate); kr.chroma = m.chroma; }   // (the note strip still shows what it sings)
         const juce::ScopedLock el (editLock);
         auto now = getSnapshot();
         if (now->original == c->original && now->detectedKey == -2)
@@ -1018,7 +1142,7 @@ bool AutoChopAudioProcessor::ensureKeyShift()
             auto s = copyCurrent();
             s->detectedKey = fromName >= 0 ? fromName : kr.key;
             s->keyFromName = fromName >= 0;
-            s->keyConfidence = fromName >= 0 ? 1.0f : kr.margin;   // lead over the next-best key with other notes
+            s->keyConfidence = fromName >= 0 ? 1.0f : (legacy ? kr.margin : kr.confidence);   // 1.7: lead over the next key with other notes; 1.8: the model's sureness of the key pair
             s->chroma = kr.chroma;
             publish (s);
         }
@@ -1225,6 +1349,13 @@ void AutoChopAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         chopTree.setProperty ("pattern", s->pattern.toString(), nullptr);
         chopTree.setProperty ("sliceSize", s->sliceSize, nullptr);
         chopTree.setProperty ("picker", s->picker, nullptr);   // 1.5 (absent = a 1.4-or-older session)
+        chopTree.setProperty ("keyMethod", s->keyMethod, nullptr);   // 1.8 (absent = a 1.7-or-older session)
+        if (s->mixed())   // 1.8 MIXED: which word each syllable is in (so a session never regroups)
+        {
+            juce::String wo;
+            for (int g : s->wordOf) wo << g << ",";
+            chopTree.setProperty ("wordOf", wo, nullptr);
+        }
 
         juce::MemoryOutputStream mo (audioBlob, false);
         {
@@ -1282,6 +1413,11 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     const auto chopTree = tree.getChildWithName ("Chop");
     tree.removeChild (chopTree, nullptr);
 
+    // 1.8 TRACK KEY on / off: a session from before 1.8 had no switch; its key was "on" if it set a track key or a -/+ shift.
+    const bool hadKeyOn = tree.getChildWithProperty ("id", "keyOn").isValid();
+    const bool legacyKeyOn = ! hadKeyOn && ((int) std::lround ((double) tree.getChildWithProperty ("id", "trackKey").getProperty ("value", 0.0)) != 0
+                                            || (int) std::lround ((double) tree.getChildWithProperty ("id", "keyNudge").getProperty ("value", 0.0)) != 0);
+
     // Restore the loop, slices and pattern exactly as saved (nothing is re-detected or re-rolled).
     ac::Snapshot::Ptr s (new ac::Snapshot());
     const int ch = (int) chopTree.getProperty ("channels", 0), frames = (int) chopTree.getProperty ("frames", 0);
@@ -1328,12 +1464,23 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
             if (s->slices.empty()) s->slices = speedSlices (*s, s->sliceSize, -1);
             s->pattern = ac::Pattern::fromString (chopTree["pattern"].toString());
             s->picker = juce::jlimit (ac::pickerLegacy, ac::pickerSpread, (int) chopTree.getProperty ("picker", ac::pickerLegacy));   // older sessions: RANDOM as before
+            s->keyMethod = chopTree.hasProperty ("keyMethod") ? juce::jlimit (1, 2, (int) chopTree.getProperty ("keyMethod")) : (legacyKeyOn ? 1 : 2);
+            if (s->sliceSize == ac::sizeMixed && chopTree.hasProperty ("wordOf"))
+            {
+                std::vector<int> wo;
+                for (auto& t : juce::StringArray::fromTokens (chopTree["wordOf"].toString(), ",", "")) if (t.isNotEmpty()) wo.push_back (t.getIntValue());
+                if (wo.size() == s->slices.size())
+                {
+                    s->wordOf = wo;
+                    for (auto& x : s->slices) { s->wordsFor.push_back (x.start); s->wordsFor.push_back (x.end); }
+                }
+            }
             bool ok = s->pattern.bars > 0;
             for (auto& e : s->pattern.events) if (e.slice >= (int) s->slices.size()) ok = false;
             if (! ok)
             {
                 const auto styleIdx = (int) tree.getChildWithProperty ("id", "style").getProperty ("value", 0);
-                s->pattern = ac::generatePattern (s->slices, rate, styleIdx, 2, s->pattern.seed, s->sliceSize, picks());
+                s->pattern = makePattern (*s, styleIdx, 2, s->pattern.seed, picks());
                 s->picker = pickerForNew.load();
             }
         }
@@ -1348,6 +1495,11 @@ void AutoChopAudioProcessor::setStateInformation (const void* data, int sizeInBy
     const bool hadSize = tree.getChildWithProperty ("id", "size").isValid();
     const bool hadSpeed = tree.getChildWithProperty ("id", "speed").isValid();
     apvts.replaceState (tree);
+    if (! hadKeyOn)   // 1.8: older sessions get the switch the way they sounded
+    {
+        auto* ko = apvts.getParameter ("keyOn");
+        ko->setValueNotifyingHost (legacyKeyOn ? 1.0f : 0.0f);
+    }
     if (! hadSize)   // a session from before 1.3: keep its exact sound (FADE 0 = the old edges)
     {
         auto* f = apvts.getParameter ("fade");

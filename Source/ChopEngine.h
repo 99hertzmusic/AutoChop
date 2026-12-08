@@ -28,6 +28,19 @@ struct Snapshot : juce::ReferenceCountedObject
     double stretchedBpm = 0.0;
     std::vector<Slice> slices;
     int sliceSize = sizeSyllable;       // CHOP SIZE the slices were made at
+    // 1.8 MIXED: `slices` are the syllables; wordOf[i] = the word syllable i is in, words = those words (empty when not
+    // MIXED). wordsFor = the syllable edges they were found for (the processor regroups when the syllables change).
+    std::vector<int> wordOf;
+    std::vector<Slice> words;
+    std::vector<int> wordsFor;
+    bool mixed() const { return sliceSize == sizeMixed && wordOf.size() == slices.size() && ! words.empty(); }
+    // What a chop plays: its syllable, or (a WORD chop in MIXED) the whole word around it.
+    const Slice& sliceFor (const Event& e) const
+    {
+        const int i = juce::jlimit (0, (int) slices.size() - 1, e.slice);
+        if (e.word && mixed()) { const int w = wordOf[(size_t) i]; if (w >= 0 && w < (int) words.size()) return words[(size_t) w]; }
+        return slices[(size_t) i];
+    }
     Pattern pattern;
     int picker = pickerSpread;          // 1.5 slice picker the pattern was made with (1 = a 1.4-or-older session: RANDOM as before)
     std::vector<Pattern> fills;         // 1.4 FILLS: one-bar variations (see makeFills), made when the pattern changes
@@ -39,6 +52,7 @@ struct Snapshot : juce::ReferenceCountedObject
     // from (null = source isn't shifted). The key is found on `original` in the background (-2 = not yet, -1 = none).
     AudioData::Ptr unshifted;
     int keySemis = 0;
+    int keyMethod = 2;                  // 1.8: 2 = AutoFind's reader + detector; 1 = 1.7's (a 1.7 session with its key on keeps it)
     int detectedKey = -2;
     bool keyFromName = false;           // the file name said the key (Splice-style "_Amin"), so no guessing
     float keyConfidence = 0.0f;         // the found key's lead over the next-best key with other notes (1 = from the name)
@@ -70,6 +84,8 @@ struct EngineParams
     float random = 0.0f;    // % RANDOM
     float speedSemis = 0.0f;   // 1.6: pitch the tape-style SPEED added to the vocal (2x = +12); CHIPMUNK off keeps the voice
     bool keyHold = false, keyChoke = true;
+    // 1.8 PLAY off / PATTERN ON NOTES with no note held: the chops fade out (and back in) but the pattern keeps its place.
+    bool gateOpen = true;
 };
 
 class ChopEngine
@@ -78,7 +94,7 @@ public:
     void prepare (double sampleRate);
     void reset();
     // Plays one slice now, whole (click a slice on the screen to hear it). Audio thread.
-    void audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm);
+    void audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm, bool word = false);
     // 1.4 PLAY ON KEYBOARD (audio thread): a key plays a slice (velocity 0..1); key up lets it go (HOLD mode).
     void noteOn (const Snapshot* snap, const EngineParams& p, int slice, float velocity, int note, double bpm);
     void noteOff (int note);
@@ -109,6 +125,7 @@ private:
         bool curve = false;                         // equal-power (sine) edges instead of straight ones
         double startBeat = -1.0; juce::uint64 sig = 0;   // which chop this is, exactly (catch-up)
         int note = -1;                              // KEYS: the key that plays it
+        bool gated = true;                          // 1.8: false = played by hand (a key, a click): PLAY / PATTERN ON NOTES don't mute it
         bool tape = false; double tapeT = 0.0, tapeLen = 1.0;   // FILLS tape stop
         float gL = 1.0f, gR = 1.0f;                 // pan (exactly 1, 1 when centred)
         bool gater = false;                         // 1/32 volume chop (MOVE shape GATER)
@@ -146,9 +163,12 @@ private:
 
     // Smoothed controls
     float sMix = 1.0f, sSpace = 0.0f, sCut = 0.0f, smooth = 0.001f, gaterSmooth = 0.01f;
+    float gateG = 1.0f, gateUp = 0.01f, gateDown = 0.001f;   // 1.8 PLAY / PATTERN ON NOTES gate (2 ms in, 12 ms out)
     // Tone: TPT state-variable low-pass then high-pass
     struct Svf { float ic1 = 0, ic2 = 0; };
     Svf lp[2], hp[2];
+    Svf hlp[2], hhp[2];   // 1.8: TONE for hand-played chops while the gate is moving / shut
+    int handTail = 0;
     float lpG = 1.0f, hpG = 0.0f, lastLpHz = -1.0f, lastHpHz = -1.0f;
     // Echo (dotted 1/8) + reverb on the SPACE send
     std::vector<float> dl[2];

@@ -497,7 +497,7 @@ juce::String Pattern::toString() const
     s << "2|" << style << "|" << bars << "|" << (juce::int64) seed << "|" << numSlices << "|" << ((edited ? 1 : 0) | (words ? 2 : 0)) << "|";
     for (auto& e : events)
         s << e.tick << "," << e.len << "," << e.slice << "," << e.semis << "," << (e.reverse ? 1 : 0) << "," << e.level
-          << "," << e.pan << "," << e.roll << "," << e.offset << "," << (e.locked ? 1 : 0) << ";";
+          << "," << e.pan << "," << e.roll << "," << e.offset << "," << (e.locked ? 1 : 0) << (e.word ? ",1" : "") << ";";   // 1.8: ",1" = a WORD chop (MIXED)
     return s;
 }
 
@@ -517,7 +517,7 @@ Pattern Pattern::fromString (const juce::String& str)
     for (auto& ev : juce::StringArray::fromTokens (parts[v2 ? 6 : 5], ";", ""))
     {
         auto f = juce::StringArray::fromTokens (ev, ",", "");
-        if (v2 ? (f.size() != 9 && f.size() != 10) : f.size() != 6) continue;   // (1.3.1 added "locked")
+        if (v2 ? (f.size() < 9 || f.size() > 11) : f.size() != 6) continue;   // (1.3.1 added "locked", 1.8 "word")
         Event e;
         e.tick = f[0].getIntValue(); e.len = f[1].getIntValue(); e.slice = f[2].getIntValue();
         e.semis = f[3].getIntValue(); e.reverse = f[4].getIntValue() != 0; e.level = f[5].getIntValue();
@@ -527,6 +527,7 @@ Pattern Pattern::fromString (const juce::String& str)
             e.roll = juce::jlimit (0, numRolls - 1, f[7].getIntValue());
             e.offset = juce::jmax (0, f[8].getIntValue());
             e.locked = f.size() > 9 && f[9].getIntValue() != 0;
+            e.word = f.size() > 10 && f[10].getIntValue() != 0;
         }
         if (e.tick < 0 || e.tick >= p.lengthTicks() || e.len <= 0 || e.slice < 0) continue;
         p.events.push_back (e);
@@ -540,8 +541,8 @@ void annotateRepeats (Pattern& p)
     auto& ev = p.events;
     for (size_t i = 0; i < ev.size(); ++i)
     {
-        const int maxGap = p.words ? ticksPerBeat : ticksPerStep;   // a word said again within a beat is a repeat
-        const bool cont = i > 0 && ev[i].slice == ev[i - 1].slice && ev[i].reverse == ev[i - 1].reverse
+        const int maxGap = p.words || ev[i].word ? ticksPerBeat : ticksPerStep;   // a word said again within a beat is a repeat
+        const bool cont = i > 0 && ev[i].slice == ev[i - 1].slice && ev[i].reverse == ev[i - 1].reverse && ev[i].word == ev[i - 1].word
                           && ev[i].tick - ev[i - 1].tick <= maxGap && ev[i - 1].roll == rollOff && ev[i].roll == rollOff;
         ev[i].rep = cont ? ev[i - 1].rep + 1 : 0;
     }
@@ -1686,9 +1687,11 @@ bool moveChopToStep (Pattern& p, int eventIndex, int step)
 }
 
 // ── CHOP SIZE: words + phrases ─────────────────────────────────────────────────
-std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syl, int size)
+std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syl, int size,
+                                std::vector<int>* groupOf)
 {
-    if (size == sizeSyllable || syl.size() < 2 || sr <= 0) return syl;
+    if (groupOf != nullptr) { groupOf->resize (syl.size()); for (size_t i = 0; i < syl.size(); ++i) (*groupOf)[i] = (int) i; }
+    if (size == sizeSyllable || size == sizeMixed || syl.size() < 2 || sr <= 0) return syl;
     const bool phrase = size == sizePhrase;
     const double beat = 60.0 / juce::jlimit (40.0, 250.0, loopBpm > 0 ? loopBpm : 120.0);
     const double minLen = phrase ? juce::jmax (0.6, 1.5 * beat) : juce::jmax (0.22, 0.5 * beat);
@@ -1706,6 +1709,8 @@ std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr
     };
     std::vector<Slice> out;
     Slice cur = syl[0];
+    auto group = [groupOf] (size_t i, int g) { if (groupOf != nullptr) (*groupOf)[i] = g; };
+    group (0, 0);
     for (size_t i = 1; i < syl.size(); ++i)
     {
         const auto& nx = syl[i];
@@ -1715,14 +1720,114 @@ std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr
         const double curLen = (cur.end - cur.start) / sr, merged = (nx.end - cur.start) / sr;
         if ((curLen < minLen && merged <= maxLen * 1.25) || (! brk && merged <= maxLen)) cur.end = nx.end;
         else { measureSlice (audio, cur); out.push_back (cur); cur = nx; }
+        group (i, (int) out.size());
     }
     if (! out.empty() && (cur.end - cur.start) / sr < minLen * 0.5 && (cur.end - out.back().start) / sr <= maxLen * 1.3)
     {
         out.back().end = cur.end;
         measureSlice (audio, out.back());
+        if (groupOf != nullptr) for (auto& g : *groupOf) if (g == (int) out.size()) g = (int) out.size() - 1;
     }
     else { measureSlice (audio, cur); out.push_back (cur); }
     return out;
+}
+
+std::vector<int> wordGroups (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syl)
+{
+    std::vector<int> g;
+    groupSlices (audio, sr, loopBpm, syl, sizeWord, &g);
+    return g;
+}
+
+std::vector<Slice> wordsFromGroups (const std::vector<Slice>& syl, const std::vector<int>& wordOf)
+{
+    std::vector<Slice> w;
+    if (wordOf.size() != syl.size()) return w;
+    std::vector<double> e2, len;
+    for (size_t i = 0; i < syl.size(); ++i)
+    {
+        const int g = wordOf[i];
+        if (g < 0) continue;
+        while ((int) w.size() <= g) { Slice x; x.start = syl[i].start; x.end = syl[i].end; w.push_back (x); e2.push_back (0.0); len.push_back (0.0); }
+        auto& x = w[(size_t) g];
+        x.start = juce::jmin (x.start, syl[i].start); x.end = juce::jmax (x.end, syl[i].end);
+        x.peak = juce::jmax (x.peak, syl[i].peak);
+        e2[(size_t) g] += (double) syl[i].rms * syl[i].rms * syl[i].length(); len[(size_t) g] += syl[i].length();
+    }
+    for (size_t g = 0; g < w.size(); ++g) w[g].rms = len[g] > 0 ? (float) std::sqrt (e2[g] / len[g]) : 0.0f;
+    return w;
+}
+
+int firstSyllableOf (const std::vector<int>& wordOf, int word)
+{
+    for (size_t i = 0; i < wordOf.size(); ++i) if (wordOf[i] == word) return (int) i;
+    return -1;
+}
+
+void canonWords (Pattern& p, const std::vector<int>& wordOf)
+{
+    for (auto& e : p.events)
+    {
+        if (! e.word) continue;
+        if (e.slice < 0 || e.slice >= (int) wordOf.size()) { e.word = false; continue; }
+        e.slice = juce::jmax (0, firstSyllableOf (wordOf, wordOf[(size_t) e.slice]));
+    }
+}
+
+bool setChopWord (Event& e, bool word, const std::vector<Slice>& syl, const std::vector<int>& wordOf, const std::vector<Slice>& words,
+                  double sr, double contentBpm)
+{
+    if (wordOf.size() != syl.size() || syl.empty() || e.word == word || e.slice < 0 || e.slice >= (int) syl.size()) return false;
+    const int w = wordOf[(size_t) e.slice];
+    if (word)
+    {
+        e.word = true;
+        e.slice = juce::jmax (0, firstSyllableOf (wordOf, w));
+        return true;
+    }
+    int target = juce::jmax (0, firstSyllableOf (wordOf, w));
+    if (e.offset > 0 && w >= 0 && w < (int) words.size() && sr > 0 && contentBpm > 0)
+    {
+        const double pos = words[(size_t) w].start + e.offset / (double) ticksPerBeat * 60.0 / contentBpm * sr;
+        for (size_t i = 0; i < syl.size(); ++i)
+            if (wordOf[i] == w && pos >= syl[i].start && pos < syl[i].end) { target = (int) i; e.offset = 0; break; }
+    }
+    e.word = false;
+    e.slice = target;
+    return true;
+}
+
+Pattern generateMixed (const std::vector<Slice>& syl, const std::vector<int>& wordOf, const std::vector<Slice>& words, double sr,
+                       int style, int bars, uint32_t seed, const Picks& picks)
+{
+    auto S = generatePattern (syl, sr, style, bars, seed ^ 0x5171AB1Eu, sizeSyllable, picks);
+    if (words.empty() || wordOf.size() != syl.size()) return S;
+    Picks pw = picks;   // the slices to steer away from, as words
+    pw.avoid.clear();
+    for (int a : picks.avoid) if (a >= 0 && a < (int) wordOf.size() && std::find (pw.avoid.begin(), pw.avoid.end(), wordOf[(size_t) a]) == pw.avoid.end()) pw.avoid.push_back (wordOf[(size_t) a]);
+    auto W = generatePattern (words, sr, style, bars, seed, sizeWord, pw);
+    Pattern p;
+    p.style = S.style; p.bars = S.bars; p.seed = seed; p.numSlices = (int) syl.size(); p.words = false;
+    const int stab = 3 * ticksPerBeat;   // the last beat of each bar
+    for (int b = 0; b < p.bars; ++b)
+    {
+        const int from = b * ticksPerBar + stab, to = (b + 1) * ticksPerBar;
+        bool sylHere = false;
+        for (auto& e : S.events) if (e.tick >= from && e.tick < to) sylHere = true;
+        for (auto e : W.events)
+        {
+            if (e.tick < b * ticksPerBar || e.tick >= to) continue;
+            if (sylHere && e.tick >= from) continue;
+            if (sylHere) e.len = juce::jmin (e.len, from - e.tick);
+            e.word = true;
+            e.slice = juce::jmax (0, firstSyllableOf (wordOf, juce::jlimit (0, (int) words.size() - 1, e.slice)));
+            p.events.push_back (e);
+        }
+        if (sylHere)
+            for (auto e : S.events) if (e.tick >= from && e.tick < to) { e.word = false; p.events.push_back (e); }
+    }
+    tidyPattern (p, (int) syl.size());
+    return p;
 }
 
 std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size)
@@ -1760,8 +1865,28 @@ static std::vector<int> usedSlices (const Pattern& p)
     return order;
 }
 
-Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker)
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker,
+                    const std::vector<int>* wordOf, const std::vector<Slice>* words)
 {
+    if (wordOf != nullptr && words != nullptr && wordOf->size() == slices.size() && ! words->empty()
+        && std::any_of (p.events.begin(), p.events.end(), [] (const Event& e) { return e.word; }))
+    {
+        // 1.8 MIXED: the word chops swap among the words, the syllable chops among the syllables.
+        Pattern pw = p, ps = p;
+        pw.events.clear(); ps.events.clear(); pw.words = true; pw.numSlices = (int) words->size();
+        for (auto e : p.events)
+            if (e.word) { e.slice = (*wordOf)[(size_t) juce::jlimit (0, (int) wordOf->size() - 1, e.slice)]; pw.events.push_back (e); }
+            else ps.events.push_back (e);
+        const auto nw = swapSlices (pw, *words, sr, seed, picker), ns = swapSlices (ps, slices, sr, seed ^ 0x5171AB1Eu, picker);
+        Pattern out = p;
+        size_t iw = 0, is = 0;
+        for (auto& e : out.events)
+            if (e.word) { const int w = nw.events[iw++].slice; e.slice = juce::jmax (0, firstSyllableOf (*wordOf, w)); }
+            else e.slice = ns.events[is++].slice;
+        out.edited = true;
+        annotateRepeats (out);
+        return out;
+    }
     Pattern out = p;
     const auto used = usedSlices (p);
     if (used.empty() || slices.size() < 2) return out;
@@ -1785,16 +1910,21 @@ Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double s
     return out;
 }
 
-Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker)
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker,
+                   const std::vector<int>* wordOf, const std::vector<Slice>* words)
 {
     Picks pk; pk.version = picker;
-    auto fresh = generatePattern (slices, sr, style, bars, seed, size, pk);
-    const auto oldUsed = usedSlices (p), newUsed = usedSlices (fresh);
-    if (! oldUsed.empty())
+    const bool mixed = size == sizeMixed && wordOf != nullptr && words != nullptr;
+    auto fresh = mixed ? generateMixed (slices, *wordOf, *words, sr, style, bars, seed, pk) : generatePattern (slices, sr, style, bars, seed, size, pk);
+    // The slices the pattern plays now, kind by kind (1.8 MIXED: words stay words, syllables stay syllables).
+    for (int kind = 0; kind < (mixed ? 2 : 1); ++kind)
     {
+        auto only = [&] (const Pattern& x) { Pattern y = x; y.events.clear(); for (auto& e : x.events) if (! mixed || e.word == (kind == 1)) y.events.push_back (e); return y; };
+        const auto oldUsed = usedSlices (only (p)), newUsed = usedSlices (only (fresh));
+        if (oldUsed.empty()) continue;
         std::map<int, int> map;
         for (size_t i = 0; i < newUsed.size(); ++i) map[newUsed[i]] = oldUsed[i % oldUsed.size()];
-        for (auto& e : fresh.events) e.slice = map[e.slice];
+        for (auto& e : fresh.events) if (! mixed || e.word == (kind == 1)) e.slice = map[e.slice];
     }
     keepLocked (fresh, p);
     fresh.edited = true;

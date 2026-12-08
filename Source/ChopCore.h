@@ -82,12 +82,15 @@ struct Event
     int offset = 0;                     // ticks into the slice to start from (a gated vowel keeps moving on)
     bool locked = false;                // right-click > Lock: CHOP / SLICES / RHYTHM leave this chop alone
     bool tape = false;                  // FILLS only (never saved): this chop slows to a stop (tape stop)
+    // 1.8 MIXED chop size: play the whole WORD that contains syllable `slice` (slice is always a syllable index, and for a
+    // word chop it is the word's first syllable). Only means something when the slices are MIXED (Snapshot::wordOf).
+    bool word = false;
     // Derived (annotateRepeats, never saved): position in a run of the same chop played back to back.
     int rep = 0, run = 1;
     bool operator== (const Event& o) const
     {
         return tick == o.tick && len == o.len && slice == o.slice && semis == o.semis && reverse == o.reverse && level == o.level
-            && pan == o.pan && roll == o.roll && offset == o.offset && locked == o.locked;
+            && pan == o.pan && roll == o.roll && offset == o.offset && locked == o.locked && word == o.word;
     }
 };
 
@@ -127,14 +130,36 @@ Pattern generatePattern (const std::vector<Slice>& slices, double sr, int style,
 
 // Slices at a CHOP SIZE: syllables (sliceAudio), or syllables grouped into words / phrases at pauses and dips.
 std::vector<Slice> sliceAudioSized (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, int size);
-std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syllables, int size);
+// groupOf (optional): which group (word / phrase) each syllable ends up in. MIXED slices = syllables (as SYLLABLE).
+std::vector<Slice> groupSlices (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syllables, int size,
+                                std::vector<int>* groupOf = nullptr);
+
+// ── 1.8 MIXED: words over the syllables ──
+// wordOf[i] = the word syllable i belongs to (0, 0, 1, 1, 1, 2 ...). Words are whole runs of syllables.
+std::vector<int> wordGroups (const juce::AudioBuffer<float>& audio, double sr, double loopBpm, const std::vector<Slice>& syllables);
+// Word slices from the groups: first syllable's start to last syllable's end (rms = length-weighted, peak = max).
+std::vector<Slice> wordsFromGroups (const std::vector<Slice>& syllables, const std::vector<int>& wordOf);
+int firstSyllableOf (const std::vector<int>& wordOf, int word);   // -1 if no such word
+// Word chops point at their word's first syllable; with no words (not MIXED) every chop is a syllable chop.
+void canonWords (Pattern& p, const std::vector<int>& wordOf);
+// The chop's SYL / WORD switch. SYL -> WORD: the word containing its syllable. WORD -> SYL: the syllable the chop's
+// offset lands in (offset then 0), else the word's first syllable. Returns false if nothing changed.
+bool setChopWord (Event& e, bool word, const std::vector<Slice>& syllables, const std::vector<int>& wordOf, const std::vector<Slice>& words,
+                  double sr, double contentBpm);
+// A MIXED pattern: the style's WORD pattern (on the words), with the last beat of every bar taken from the style's
+// SYLLABLE pattern (its stabs, rolls and stutters), where it has chops there. Deterministic per seed.
+Pattern generateMixed (const std::vector<Slice>& syllables, const std::vector<int>& wordOf, const std::vector<Slice>& words, double sr,
+                       int style, int bars, uint32_t seed, const Picks& picks = {});
 
 // SLICES (1.3.1): new slices, same rhythm. Every chop keeps its step, length, repeats, pitch, pan, volume, reverse;
 // only WHICH slice plays changes. A slice used several times maps to one new slice, so repeats stay repeats.
 // Uses the style pickers' weighting (the hook first). Locked chops keep theirs.
-Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker = pickerSpread);
+// 1.8 MIXED (wordOf / words given): word chops get new words, syllable chops new syllables.
+Pattern swapSlices (const Pattern& p, const std::vector<Slice>& slices, double sr, uint32_t seed, int picker = pickerSpread,
+                    const std::vector<int>* wordOf = nullptr, const std::vector<Slice>* words = nullptr);
 // RHYTHM (1.3.1): a new rhythm in the style, playing the slices the pattern uses now. Locked chops stay.
-Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker = pickerSpread);
+Pattern newRhythm (const Pattern& p, const std::vector<Slice>& slices, double sr, int style, int bars, uint32_t seed, int size, int picker = pickerSpread,
+                   const std::vector<int>* wordOf = nullptr, const std::vector<Slice>* words = nullptr);
 // Put the locked chops of `from` back into `p` (they replace whatever is on their step).
 void keepLocked (Pattern& p, const Pattern& from);
 // The strongest slice (what the styles treat as the hook).

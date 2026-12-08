@@ -13,6 +13,7 @@ void ChopEngine::prepare (double sampleRate)
     reverb.setSampleRate (sr);
     smooth = (float) (1.0 - std::exp (-1.0 / (0.02 * sr)));   // 20 ms control smoothing
     gaterSmooth = (float) (1.0 - std::exp (-1.0 / (0.0025 * sr)));   // gater edges: 2.5 ms, no clicks
+    gateUp = (float) (1.0 / (0.002 * sr)); gateDown = (float) (1.0 / (0.012 * sr));
     reset();
 }
 
@@ -21,11 +22,12 @@ void ChopEngine::reset()
     for (auto& v : voices) { v.active = false; v.data = nullptr; }
     for (auto& d : dl) std::fill (d.begin(), d.end(), 0.0f);
     dlPos = 0; dlTime = 0.0f; echoLp[0] = echoLp[1] = 0.0f;
-    for (int c = 0; c < 2; ++c) { lp[c] = {}; hp[c] = {}; }
+    for (int c = 0; c < 2; ++c) { lp[c] = {}; hp[c] = {}; hlp[c] = {}; hhp[c] = {}; }
+    handTail = 0;
     lastLpHz = lastHpHz = -1.0f;
     reverb.reset();
     anchorValid = false; wasPlaying = false; sinceAnchor = 0;
-    sMix = 1.0f; sSpace = 0.0f; sCut = 0.0f;
+    sMix = 1.0f; sSpace = 0.0f; sCut = 0.0f; gateG = 1.0f;
     totalSamples = 0; currentEvent = -1; voiceCounter = 0;
     lastSnap = nullptr; lastHash = 0;
 }
@@ -95,7 +97,7 @@ void ChopEngine::noteOn (const Snapshot* snap, const EngineParams& p, int slice,
     e.len = p.keyHold ? 16 * ticksPerBar : juce::jlimit (3, 8 * ticksPerBeat, (int) std::ceil (secs * b / 60.0 * ticksPerBeat) + 1);
     EngineParams q = p; q.gate = 100.0f; q.move = 0.0f;
     startVoiceFor (*snap, q, e, 0, 1, e.len, b);
-    for (auto& v : voices) if (v.active && ! v.releasing && v.age == voiceCounter) v.note = note;
+    for (auto& v : voices) if (v.active && ! v.releasing && v.age == voiceCounter) { v.note = note; v.gated = false; }
 }
 
 void ChopEngine::noteOff (int note)
@@ -104,23 +106,25 @@ void ChopEngine::noteOff (int note)
         if (v.active && v.note == note && ! v.releasing) { v.releasing = true; v.relStep = juce::jmax (v.gateStep, 1.0e-6f); v.note = -1; }
 }
 
-void ChopEngine::audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm)
+void ChopEngine::audition (const Snapshot* snap, const EngineParams& p, int slice, double bpm, bool word)
 {
     if (snap == nullptr || ! snap->hasAudio() || slice < 0 || slice >= (int) snap->slices.size()) return;
     Event e;
     e.slice = slice;
-    const auto& sl = snap->slices[(size_t) slice];
+    e.word = word;
+    const auto& sl = snap->sliceFor (e);
     const double secs = sl.length() / juce::jmax (1.0, snap->source->rate);
     e.len = juce::jlimit (3, 8 * ticksPerBeat, (int) std::ceil (secs * juce::jlimit (20.0, 400.0, bpm) / 60.0 * ticksPerBeat) + 1);
     EngineParams q = p;
     q.gate = 100.0f; q.move = 0.0f; q.pitch = p.pitch;
     startVoiceFor (*snap, q, e, 0, 1, e.len, juce::jlimit (20.0, 400.0, bpm));
+    for (auto& v : voices) if (v.active && v.age == voiceCounter) v.gated = false;   // a click is always heard
 }
 
 void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const Event& e, int rep, int run, int gateTicks, double bpm, int ringTicks,
                                 juce::int64 elapsed)
 {
-    const auto& sl = s.slices[(size_t) juce::jlimit (0, (int) s.slices.size() - 1, e.slice)];
+    const auto& sl = s.sliceFor (e);   // 1.8: a WORD chop in MIXED plays the whole word
     // STRETCH uses the time-stretched loop; while it's being rebuilt for a new tempo (tempo change, duplicated
     // track, new sample) it uses the nearest one, sped up / slowed down to the exact tempo, or the original
     // at vari-speed. Never the original at its own speed: that's what put chops out of time (1.3.0).
@@ -233,6 +237,7 @@ void ChopEngine::startVoiceFor (const Snapshot& s, const EngineParams& p, const 
     v->age = ++voiceCounter;
     v->startBeat = nextStartBeat; v->sig = chopSig (e, rep, run, gateTicks, ringTicks);
     v->note = -1;
+    v->gated = true;
     v->tape = e.tape; v->tapeT = 0.0; v->tapeLen = juce::jmax (1.0, (double) v->gateLeft);
     nextStartBeat = -1.0;
     if (elapsed > 0)   // catch-up: already this far into the chop
@@ -249,7 +254,8 @@ juce::uint64 ChopEngine::chopSig (const Event& e, int rep, int run, int gateTick
 {
     juce::uint64 h = 1469598103934665603ull;
     for (juce::int64 x : { (juce::int64) e.slice, (juce::int64) e.semis, (juce::int64) e.reverse, (juce::int64) e.len, (juce::int64) e.level, (juce::int64) e.pan,
-                           (juce::int64) e.roll, (juce::int64) e.offset, (juce::int64) rep, (juce::int64) run, (juce::int64) gateTicks, (juce::int64) ringTicks })
+                           (juce::int64) e.roll, (juce::int64) e.offset, (juce::int64) rep, (juce::int64) run, (juce::int64) gateTicks, (juce::int64) ringTicks,
+                           (juce::int64) e.word })
         h = (h ^ (juce::uint64) x) * 1099511628211ull;
     return h;
 }
@@ -260,8 +266,9 @@ juce::uint64 ChopEngine::patternHash (const Snapshot& s)
     auto mix = [&h] (juce::int64 x) { h = (h ^ (juce::uint64) x) * 1099511628211ull; };
     mix ((juce::int64) (juce::pointer_sized_int) s.source.get());
     mix (s.pattern.bars);
-    for (auto& e : s.pattern.events) { mix (e.tick); mix (e.len); mix (e.slice); mix (e.semis); mix (e.reverse); mix (e.level); mix (e.pan); mix (e.roll); mix (e.offset); }
+    for (auto& e : s.pattern.events) { mix (e.tick); mix (e.len); mix (e.slice); mix (e.semis); mix (e.reverse); mix (e.level); mix (e.pan); mix (e.roll); mix (e.offset); mix (e.word); }
     for (auto& x : s.slices) { mix (x.start); mix (x.end); }
+    for (auto& x : s.words) { mix (x.start); mix (x.end); }
     return h;
 }
 
@@ -362,7 +369,15 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
 
     for (int i = from; i < to; ++i)
     {
-        float cl = 0.0f, cr = 0.0f;
+        // 1.8 PLAY / PATTERN ON NOTES: the pattern's chops (and the dry loop) fade; echo + reverb tails ring on,
+        // and chops played by hand (keys, a click on a slice) are always heard.
+        float gg = 1.0f;
+        if (! p.gateOpen || gateG < 1.0f)
+        {
+            gateG = p.gateOpen ? juce::jmin (1.0f, gateG + gateUp) : juce::jmax (0.0f, gateG - gateDown);
+            gg = gateG * gateG * (3.0f - 2.0f * gateG);
+        }
+        float cl = 0.0f, cr = 0.0f, hl = 0.0f, hr = 0.0f;
         for (auto& v : voices)
         {
             if (! v.active) continue;
@@ -388,8 +403,10 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
             const auto& b = v.data->buf;
             const float l = read (b, 0, v.pos);
             const float r = b.getNumChannels() > 1 ? read (b, 1, v.pos) : l;
-            if (v.gL == 1.0f && v.gR == 1.0f) { cl += l * g; cr += r * g; }   // centred: exactly as 1.0 did
-            else { cl += l * (g * v.gL); cr += r * (g * v.gR); }
+            float& sl = v.gated ? cl : hl;
+            float& sr2 = v.gated ? cr : hr;
+            if (v.gL == 1.0f && v.gR == 1.0f) { sl += l * g; sr2 += r * g; }   // centred: exactly as 1.0 did
+            else { sl += l * (g * v.gL); sr2 += r * (g * v.gR); }
             if (v.tape)   // FILLS tape stop: the speed falls to nothing over the fill
             {
                 const double k = juce::jmax (0.0, 1.0 - v.tapeT / v.tapeLen);
@@ -404,6 +421,10 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
         sCut += (toneT - sCut) * smooth;
 
         float yl = cl * sMix, yr = cr * sMix;
+        // Gate fully open: hand-played chops share the pattern's TONE filter, exactly as 1.7. While the gate is moving or
+        // shut they go through their own copy of it, so only the pattern (after its filter, same state as if it never
+        // stopped) is faded.
+        const bool split = gg < 1.0f;
         if (loopOn && sMix < 0.9999f)
         {
             const double ppq = anchorPpq + (double) (sinceAnchor + i) * bps;
@@ -416,6 +437,7 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
             const float r = loopData->buf.getNumChannels() > 1 ? read (loopData->buf, 1, pos) : l;
             yl += l * g; yr += r * g;
         }
+        if (! split && (hl != 0.0f || hr != 0.0f)) { yl += hl * sMix; yr += hr * sMix; }
 
         // TONE: low-pass (left) / high-pass (right), both always running so the sweep is smooth.
         const float lpHz = sCut < 0.0f ? juce::jmin (nyq, 20000.0f * std::pow (0.02f, -sCut / 100.0f)) : juce::jmin (nyq, 20000.0f);
@@ -434,6 +456,18 @@ void ChopEngine::renderSpan (const Snapshot* s, const EngineParams& p, float* L,
         };
         yl = svf (hp[0], svf (lp[0], yl, lpG, false), hpG, true);
         yr = svf (hp[1], svf (lp[1], yr, lpG, false), hpG, true);
+        if (split)
+        {
+            yl *= gg; yr *= gg;
+            if (hl != 0.0f || hr != 0.0f) handTail = (int) (0.25 * sr);
+        }
+        if (handTail > 0)
+        {
+            const float xl = split ? hl * sMix : 0.0f, xr = split ? hr * sMix : 0.0f;
+            yl += svf (hhp[0], svf (hlp[0], xl, lpG, false), hpG, true);
+            yr += svf (hhp[1], svf (hlp[1], xr, lpG, false), hpG, true);
+            if (--handTail == 0) for (int c = 0; c < 2; ++c) { hlp[c] = {}; hhp[c] = {}; }
+        }
 
         // SPACE: dotted-1/8 echo (ported from the VocalChop delay) feeding a reverb.
         dlTime += (dlTarget - dlTime) * smooth;
@@ -483,6 +517,7 @@ void ChopEngine::process (const Snapshot* snap, const EngineParams& p, float* L,
             {
                 anchorValid = true; anchorPpq = chunkPpq; anchorBpm = bpm; sinceAnchor = 0;
             }
+            if (! wasPlaying) gateG = p.gateOpen ? 1.0f : 0.0f;   // 1.8: starting with the gate shut = no blip on the first chop
             wasPlaying = true;
             // Pattern / slices changed (CHOP, style, size, edits, UNDO...) or the song jumped / started mid-chop:
             // pick up the chop that belongs at this exact point of the bar.

@@ -59,8 +59,9 @@ inline float styleMove (int s)        { return styleInfo (s).move; }
 // CHOP SIZE (1.3): what a slice is. SYLLABLE = the 1.0 slicer (short, can sound like a lead);
 // WORD = syllables grouped into words at pauses / dips; PHRASE = words grouped into short lines.
 // WORD and PHRASE also switch the style to word patterns: longer steps, repeated words, call + response.
-enum ChopSize { sizeSyllable = 0, sizeWord, sizePhrase, numSizes };
-inline const char* sizeName (int z) { static const char* n[] = { "SYL", "WORD", "PHRASE" }; return n[z >= 0 && z < numSizes ? z : 1]; }
+// 1.8 MIXED (appended): the pattern plays words AND syllables; each chop has its own SYL / WORD switch (Event::word).
+enum ChopSize { sizeSyllable = 0, sizeWord, sizePhrase, sizeMixed, numSizes };
+inline const char* sizeName (int z) { static const char* n[] = { "SYL", "WORD", "PHRASE", "MIXED" }; return n[z >= 0 && z < numSizes ? z : 1]; }
 // What picking a style sets CHOP SIZE to: WORD for most; the melodic "lead" styles keep SYLLABLE, Ambient PHRASE.
 inline int styleSize (int s)
 {
@@ -144,8 +145,11 @@ inline constexpr int numFillKinds = numFillTypes - 1;   // the real ones (AUTO p
 // ── 1.4: PLAY ON KEYBOARD ─────────────────────────────────────────────────────
 // KEYS off: as before, a held note transposes (C3 = no change). KEYS on: C3 up plays slice 1, 2, 3...;
 // notes below C3 transpose (C2 = no change).
-enum KeysMode { keysOff = 0, keysOnly, keysPlus, numKeysModes };
-inline const char* keysName (int k) { static const char* n[] = { "OFF", "KEYS", "KEYS + PATTERN" }; return n[k >= 0 && k < numKeysModes ? k : 0]; }
+// 1.8 PATTERN ON NOTES (appended): the pattern plays (locked to the host) only while a MIDI note is held, any note,
+// any velocity; no notes = silence (short fades). Notes don't transpose in this mode.
+enum KeysMode { keysOff = 0, keysOnly, keysPlus, keysGate, numKeysModes };
+inline const char* keysName (int k) { static const char* n[] = { "OFF", "KEYS", "KEYS + PATTERN", "PATTERN ON NOTES" }; return n[k >= 0 && k < numKeysModes ? k : 0]; }
+inline bool keysPlaySlices (int k) { return k == keysOnly || k == keysPlus; }
 inline constexpr int keysBaseNote = 60;   // C3 (Logic / Ableton naming)
 
 // Per-chop REPEAT (chop controls): re-trigger the chop at this rate for its whole length.

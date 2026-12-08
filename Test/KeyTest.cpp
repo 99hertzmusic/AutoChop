@@ -182,7 +182,7 @@ static void fileNames()
         { "Bbmaj_vocal.wav", 10 },
         { "take-me-higher_128bpm.wav", -1 },
         { "Deep Abstract Vocal 124.wav", -1 },
-        { "Big_Ending_A_take.wav", -1 },
+        { "Big_Ending_A_take.wav", 9 },   // 1.8: AutoFind's reader takes a lone note letter as a major key (Sam: "F" = F major)
         { "Em_hook.wav", 12 + 4 },
     };
     int ok = 0;
@@ -451,6 +451,7 @@ static void processorTests (const juce::File& outDir)
     juce::AudioBuffer<float> r0;
     check (p->render (r0, SR, 124.0), "renders before any shift");
 
+    setParam (*p, "keyOn", 1.0f);       // 1.8: the key shift has its own ON / OFF (new instances start OFF)
     setParam (*p, "trackKey", 1 + 0);   // C MAJ
     check (waitShift (*p, 0), "TRACK KEY C MAJ on an A MIN vocal: 0 st (relative keys)");
     setParam (*p, "trackKey", 1 + 12 + 2);   // D MIN -> +5
@@ -518,6 +519,7 @@ static void processorTests (const juce::File& outDir)
 
     // Tape-style SPEED 1.5x moves the vocal a fifth: A MIN -> E MIN, so TRACK KEY E MIN = 0
     auto t = makeProc();
+    setParam (*t, "keyOn", 1.0f);
     t->loadAudio (vocal, SR, "hook_124bpm.wav", "/tmp/y.wav", 1u);
     t->ensureKeyShift();
     setParam (*t, "speed", 2.0f);   // 1.5x

@@ -69,7 +69,16 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     bool keyPressed (const juce::KeyPress&) override;
     bool dragHover = false;
-    int selectedTick = -1;      // the chop picked in the lane (-1 none)
+    int selectedTick = -1;      // the chop picked in the lane (-1 none): the one the chop panel shows
+    // 1.8 multi-select: every selected chop (by tick, selectedTick included). Shift-click, or SELECT MORE on the chop
+    // panel, adds / removes; a plain click on a chop that isn't selected picks just that one.
+    std::vector<int> selTicks;
+    bool addMode = false;       // SELECT MORE (the visible twin of shift-click)
+    std::vector<int> selectedIndices() const;   // event indices of the selection (selectedTick's first)
+    void selectOnlyTick (int tick) { selectedTick = tick; selTicks.clear(); if (tick >= 0) selTicks.push_back (tick); repaint(); }
+    void toggleTick (int tick);
+    void selectAll();
+    bool isSelectedTick (int tick) const { return tick == selectedTick || std::find (selTicks.begin(), selTicks.end(), tick) != selTicks.end(); }
     int brushSlice = -1;        // slice new chops play (-1 = the pattern's main slice)
     std::function<void()> onOpenChop, onCloseChop;
     std::function<void (const juce::String&, bool)> onMessage;
@@ -154,6 +163,9 @@ private:
     ChopDisplay& display;
     juce::OwnedArray<Knob> knobs;   // slice, pitch, pan, volume, length
     juce::TextButton reverseButton { "REVERSE" }, removeButton { "REMOVE" }, backButton { "BACK" };
+    // 1.8: the selection (SELECT MORE = the visible twin of shift-click; ALL; ONE = back to this chop only) and,
+    // in MIXED, what the chop plays: a SYLLABLE or the WORD around it.
+    juce::TextButton moreButton { "SELECT MORE" }, allButton { "ALL" }, oneButton { "ONE" }, sylButton { "SYLLABLE" }, wordButton { "WORD" };
     juce::OwnedArray<juce::TextButton> repeatKeys;
     bool newGesture = true, refreshing = false;
     juce::String title, sub;
@@ -202,6 +214,8 @@ public:
     void showBrowser (bool b) { browser.setVisible (b); if (b) browser.toFront (false); }
     void openChopAt (int eventIndex) { display.selectEvent (eventIndex); openChop(); }
     void showTabForTest (int t) { showTab (t); }
+    ChopPanel& chopPanelForTest() { return chopPanel; }
+    ChopDisplay& displayForTest() { return display; }
     float uiScaleForTest() const { return scale; }
 
 private:
@@ -224,6 +238,9 @@ private:
     void exportSliceWavs();
     // 1.7 TRACK KEY: the vocal's key (AUTO or set by hand), the track's key, the shift, -/+ by hand.
     juce::TextButton vocalKeyButton, trackKeyButton, keyDownButton { "-" }, keyUpButton { "+" };
+    juce::TextButton keyOnButton { "OFF" };   // 1.8: TRACK KEY on / off
+    juce::TextButton playButton { "PLAY ON" };     // 1.8: PLAY on / off (header)
+    void flipParam (const char* id);
     void showKeyMenu (bool track);
     void setKeyParam (const char* id, int index);
     void paintKeyTab (juce::Graphics&);

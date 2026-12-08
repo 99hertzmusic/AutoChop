@@ -109,13 +109,18 @@ public:
     bool removeChops (int step);
     bool moveChop (int eventIndex, int step, bool undoable = true);
     bool editChop (int eventIndex, const std::function<void (ac::Event&)>& change, bool undoable = true);
+    // 1.8 multi-select: one change on several chops (one UNDO step); SYL / WORD (MIXED); remove several.
+    bool editChops (const std::vector<int>& eventIndices, const std::function<void (ac::Event&)>& change, bool undoable = true);
+    bool setChopsWord (const std::vector<int>& eventIndices, bool word);
+    bool removeChopsAt (const std::vector<int>& eventIndices);
     bool undo();
     bool canUndo() const { return ! undoStack.empty(); }
     bool redo();
     bool canRedo() const { return ! redoStack.empty(); }
     // Call BEFORE a knob / key / style change from the panel, so UNDO can put it back.
     void pushUndoNow();
-    void audition (int slice) { auditionReq.store (slice); }   // plays the slice once (audio thread picks it up)
+    // plays the slice once (audio thread picks it up); word = the whole word around it (MIXED)
+    void audition (int slice, bool word = false) { auditionReq.store (slice < 0 ? -1 : slice | (word ? 0x10000 : 0)); }
     bool ensureStretched (double hostBpm);       // synchronous (render + tests)
 
     // Render one loop of the pattern exactly as it plays (second pass, so echo / reverb tails wrap).
@@ -130,6 +135,7 @@ public:
     std::atomic<bool> uiPlaying { false };
     std::atomic<int> uiEvent { -1 };
     std::atomic<float> uiPeak { 0.0f };
+    std::atomic<bool> uiGateOpen { true };   // 1.8: false = PLAY off, or PATTERN ON NOTES with no note held (the chops are silent)
 
     // ── Test hooks ─────────────────────────────────────────────────────────
     ac::ChopEngine& engineForTest() { return engine; }
@@ -150,6 +156,8 @@ private:
     void parameterChanged (const juce::String&, float) override { triggerAsyncUpdate(); }
     void handleAsyncUpdate() override { regenerateIfNeeded(); collectGarbage(); }
     void publish (ac::Snapshot::Ptr s);
+    static void rebuildWords (ac::Snapshot& s);   // 1.8 MIXED
+    ac::Pattern makePattern (const ac::Snapshot& s, int style, int bars, uint32_t seed, const ac::Picks& pk) const;
     ac::Snapshot::Ptr copyCurrent() const;
     ac::EngineParams readParams() const;
     friend class StretchWorker;
@@ -166,6 +174,11 @@ public:
     int trackKeyParam() const { return (int) std::lround (pTrackKey->load()) - 1; }    // -1 = OFF
     int vocalKeyParam() const { return (int) std::lround (pVocalKey->load()) - 1; }    // -1 = AUTO (detected)
     int keyNudgeParam() const { return (int) std::lround (pKeyNudge->load()); }
+    bool keyOnParam() const { return pKeyOn->load() > 0.5f; }   // 1.8 TRACK KEY on / off
+    bool playParam() const { return pPlay->load() > 0.5f; }     // 1.8 PLAY
+    // 1.8: the found key may be wrong (the UI says CHECK IT). Model: below 0.5 the key pair was right ~half the time on
+    // the vocal benchmark (above: ~85 %). 1.7 detector: lead over the next key < 0.08.
+    static bool keyNeedsCheck (const ac::Snapshot& s) { return s.detectedKey >= 0 && ! s.keyFromName && s.keyConfidence < (s.keyMethod == 1 ? 0.08f : 0.5f); }
     // The vocal's key as it plays before the shift (your pick, else the detected one, plus a tape-style SPEED). -1 unknown.
     int vocalKeyNow (const ac::Snapshot& s) const;
     int wantedKeyShift (const ac::Snapshot& s) const;   // TRACK KEY match + the -/+ keys, -12..+12
@@ -181,6 +194,9 @@ private:
     std::atomic<float>* pRandom = nullptr; std::atomic<float>* pKeys = nullptr; std::atomic<float>* pKeyPlay = nullptr; std::atomic<float>* pKeyChoke = nullptr;
     std::atomic<float>* pSpeed = nullptr; std::atomic<float>* pKeepPitch = nullptr;   // 1.6
     std::atomic<float>* pTrackKey = nullptr; std::atomic<float>* pVocalKey = nullptr; std::atomic<float>* pKeyNudge = nullptr;   // 1.7
+    std::atomic<float>* pKeyOn = nullptr; std::atomic<float>* pPlay = nullptr;   // 1.8
+    std::array<bool, 128> gateNotes {};   // 1.8 PATTERN ON NOTES: notes held now (audio thread)
+    bool lastGateMode = false;
     struct KeyEvent { int at, note; float velocity; bool on; };
     std::array<KeyEvent, 128> keyEvents {};
     int sizeParam() const { return juce::jlimit (0, ac::numSizes - 1, (int) pSize->load()); }
